@@ -401,7 +401,7 @@ fn element_to_bezpath(node: Node<'_, '_>) -> Option<BezPath> {
             }
             let mut path = BezPath::new();
             path.move_to(Point::new(nums[0], nums[1]));
-            for chunk in nums[2..].chunks_exact(2) {
+            for chunk in nums[2..].as_chunks::<2>().0 {
                 path.line_to(Point::new(chunk[0], chunk[1]));
             }
             if node.tag_name().name() == "polygon" {

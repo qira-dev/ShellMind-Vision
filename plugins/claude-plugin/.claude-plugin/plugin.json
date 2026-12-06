@@ -1,11 +1,13 @@
 {
   "name": "shellmind-vision",
-  "version": "0.1.0",
-  "description": "100% Pure-Rust Cross-Platform Deterministic OS Vision, Accessibility & Computer-Use MCP Plugin (Linux, Windows, macOS)",
+  "version": "1.0.0",
+  "description": "100% Pure-Rust Cross-Platform Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin (Linux, Windows, macOS)",
   "author": {
-    "name": "ShellMind Contributors",
+    "name": "Qira-Dev",
     "url": "https://github.com/qira-dev/ShellMind-Vision"
   },
+  "repository": "https://github.com/qira-dev/ShellMind-Vision",
   "license": "Apache-2.0",
+  "skills": "./skills/",
   "mcpServers": "./.mcp.json"
 }

@@ -283,3 +283,62 @@ Every defect found during the Principal Systems Audit becomes a hard architectur
    - Live screenshots and OCR buffers stay 100% in RAM.
    - Model & optional ONNX runtime downloads use HTTPS + pinned release URLs + **SHA-256 verification** + atomic `.tmp` rename.
    - All stdin/file inputs enforce strict size bounds (32 MiB SVG, 64 MiB image) and regular-file checks (blocks `/dev/zero` OOM).
+
+---
+
+## 9. Universal Multi-Host MCP Plugin Architecture (Zero Performance Overhead)
+
+Packaging **ShellMind Vision** as a first-class AI agent plugin adds **0% runtime overhead** because plugin manifests, skills, and operational rules are static metadata files read only by the host agent — while every live tool call executes inside the single **~8.7 MB Pure-Rust singleton daemon** (`shellmind-vision stdio` proxy → local Streamable HTTP daemon).
+
+### 9.1 Dual-Ready Repository & Embedded Binary Packaging
+1. **Repository Root IS a Valid Plugin:** Pointing Claude Code or any plugin-capable agent directly at the repository root exposes everything immediately:
+   ```text
+   ShellMind_Vision/
+   ├── .claude-plugin/plugin.json         # Claude Code manifest ("skills": "./skills/", "mcpServers": "./.mcp.json")
+   ├── .mcp.json                          # Stdio singleton proxy (`shellmind-vision stdio`)
+   ├── SKILL.md                           # Master agent skill guide (32 tools + Gate 0 language onboarding)
+   ├── RULE.md                            # Mandatory operational rulebook (Zero Hallucination, Gate 0, Browser Isolation, Safety)
+   ├── rules/AGENTS.md                    # Consolidated always-on rules for Antigravity / Codex / Universal hosts
+   ├── skills/
+   │   ├── shellmind-vision/SKILL.md      # Progressive-disclosure orchestrator skill
+   │   ├── vision-control/SKILL.md        # Silent background A11y (`@eN` act/fill) & desktop automation skill
+   │   └── vision-inspect/SKILL.md        # Gate-0 multilingual OCR, live window inspection & SVG DOM skill
+   └── plugins/                           # Synced host-specific reference bundles (claude-plugin, antigravity, manifests)
+   ```
+2. **Embedded Assets Inside the Single Binary (`include_str!`):**
+   - `shellmind-cli` embeds all canonical skill and rule files at compile time (~18 KB total), so a standalone binary downloaded via `install.sh` / `install.ps1` can run `shellmind-vision install-plugin --target <host>` on **any** machine without cloning the Git repository!
+
+### 9.2 Verified Real Host Config Paths & Safe Non-Destructive Merging
+`shellmind-vision install-plugin` NEVER writes fake/unused filenames and NEVER overwrites a user's existing MCP servers — it performs atomic read → parse → merge → write-temp → rename:
+
+| Host (`--target`) | Real MCP Config Path (Non-Destructive Merge) | Real Skills & Rules Discovery Path |
+| :--- | :--- | :--- |
+| **`antigravity`** | `~/.gemini/config/plugins/shellmind-vision/mcp_config.json` + `plugin.json` | `~/.gemini/config/plugins/shellmind-vision/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` + `rules/AGENTS.md` |
+| **`claude`** | `~/.claude.json` (`mcpServers.shellmind-vision`) | `~/.claude/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` |
+| **`cursor`** | `~/.cursor/mcp.json` (`mcpServers.shellmind-vision`) | `~/.cursor/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` |
+| **`windsurf`** | `~/.codeium/windsurf/mcp_config.json` (`mcpServers.shellmind-vision`) | `~/.codeium/windsurf/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` |
+| **`zed`** | `~/.config/zed/settings.json` (`%APPDATA%\Zed\settings.json` on Windows) under **`context_servers.shellmind-vision`** | `~/.agents/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` |
+| **`codex`** | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) under **`[mcp_servers.shellmind-vision]`** | `~/.agents/skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md` |
+
+---
+
+## 10. Gate 0 Language Architecture (English Default + On-Demand Auto-Activation)
+
+To keep installation fast and lightweight while delivering rock-solid multilingual OCR across **124+ languages** (including Bengali, Hindi, Arabic, CJK, Cyrillic, and Latin scripts):
+
+1. **Default Language = English (`eng`) Only:**
+   - On a fresh install, only English (`eng`) is active by default.
+   - **macOS & Windows:** English executes immediately via hardware-accelerated OS-Native OCR (Apple Vision `VNRecognizeTextRequest` / WinRT `Windows.Media.Ocr`) with zero model downloads required.
+   - **Linux:** `install.sh` pre-fetches `eng.traineddata` (~4 MB, non-fatal if offline) into `$XDG_CACHE_HOME/shellmindvision/models/`.
+2. **Mandatory Gate 0 Agent Provisioning (`ensure_language`):**
+   - When an agent connects and detects a non-English user/screen language (e.g., Bengali `"ben"`, Hindi `"hin"`, Japanese `"jpn"`, Arabic `"ara"`), the agent calls `ensure_language` to download the quantized `tessdata_fast` model (~0.8–2.5 MB) in `< 1s` with **zero daemon restart**.
+   - **Full Backward Compatibility:** `ensure_language` accepts BOTH the legacy single-string syntax (`{"language": "list"}`, `{"language": "ben"}`, `{"language": "ben+eng"}`, `{"language": "all"}`) AND the structured array syntax (`{"languages": ["ben"], "list_only": false}`).
+3. **Automatic Secondary-Language Activation + Cap (<= 3 Models):**
+   - Whenever `ensure_language` installs or activates secondary language(s), ShellMind Vision persists the active ordered combo in `state_dir/active_languages.json` (and invalidates stale frame/file OCR caches):
+     - Fresh install → `["eng"]`.
+     - After `ensure_language({"language": "ben"})` → automatically activates `["ben", "eng"]` for all subsequent `observe_ui`, `screenshot_and_ocr`, `inspect_image_ocr`, and `find_text_in_image` calls when `languages` is omitted or `["auto"]`!
+     - Installing `"all"` (124 models) keeps the active auto-combo safely capped at **at most 3 models** (prioritizing previously active secondary languages + `"eng"`) so OCR accuracy and memory never degrade.
+     - Calling `ensure_language({"language": "eng"})` switches the active combo cleanly back to `["eng"]` (restoring fast OS-Native OCR on macOS/Windows).
+4. **Bulletproof `TESSDATA_PREFIX` & Companion-`eng` Invariant:**
+   - Whenever `ensure_language` installs any non-English model (e.g. `ben.traineddata`) into `models_dir`, it **also ensures `eng.traineddata` exists in `models_dir`** (copying from system tessdata if present or downloading via HTTPS) so combined `ben+eng` runs with `TESSDATA_PREFIX=models_dir` **never fail** due to a missing `eng.traineddata`.
+   - `TesseractFallback` sets `TESSDATA_PREFIX=models_dir` **only** when every requested language's `.traineddata` exists inside `models_dir` (valid size `>= 10_000` bytes); otherwise it falls back cleanly to system Tesseract data paths.

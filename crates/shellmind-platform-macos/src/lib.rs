@@ -1,5 +1,6 @@
 //! Pure-Rust macOS native backend (CoreGraphics Retina RAM capture, `AXUIElement` with automatic
-//! Electron/Chromium `AXManualAccessibility` activation, `CGEvent` Unicode input, TCC & Secure Input guards).
+//! Electron/Chromium `AXManualAccessibility` activation & window control, `CGEvent` Unicode input
+//! with RAII `InputGuard`, Apple Vision OCR via `objc2-vision`, TCC & Secure Input guards).
 
 pub mod mapping;
 
@@ -7,6 +8,8 @@ pub mod mapping;
 pub mod ax;
 #[cfg(target_os = "macos")]
 pub mod quartz;
+#[cfg(target_os = "macos")]
+pub mod vision_ocr;
 
 /// Returns true when compiled for macOS.
 pub const fn is_supported_target() -> bool {
@@ -27,15 +30,19 @@ mod backend {
         PlatformCapabilities, ScreenCapturer, WindowManager,
     };
 
-    use crate::{ax, quartz};
+    use crate::{ax, quartz, vision_ocr::AppleVisionOcrEngine};
 
     /// First-class 100% Pure-Rust macOS implementation of [`PlatformBackend`].
     #[derive(Debug, Default)]
-    pub struct MacosPlatformBackend;
+    pub struct MacosPlatformBackend {
+        ocr: AppleVisionOcrEngine,
+    }
 
     impl MacosPlatformBackend {
         pub fn new() -> Self {
-            Self
+            Self {
+                ocr: AppleVisionOcrEngine::new(),
+            }
         }
     }
 
@@ -61,27 +68,31 @@ mod backend {
         }
 
         async fn activate_window(&self, window_id: &str) -> Result<()> {
-            Err(VisionError::UnsupportedCapability(format!(
-                "activate_window for '{window_id}' requires AXRaise on target application"
-            )))
+            let wid = window_id.to_string();
+            tokio::task::spawn_blocking(move || ax::activate_window(&wid))
+                .await
+                .map_err(|e| VisionError::Internal(format!("activate_window join: {e}")))?
         }
 
-        async fn move_window(&self, window_id: &str, _x: f64, _y: f64) -> Result<()> {
-            Err(VisionError::UnsupportedCapability(format!(
-                "move_window for '{window_id}' requires AXPosition write permission"
-            )))
+        async fn move_window(&self, window_id: &str, x: f64, y: f64) -> Result<()> {
+            let wid = window_id.to_string();
+            tokio::task::spawn_blocking(move || ax::move_window(&wid, x, y))
+                .await
+                .map_err(|e| VisionError::Internal(format!("move_window join: {e}")))?
         }
 
-        async fn resize_window(&self, window_id: &str, _width: f64, _height: f64) -> Result<()> {
-            Err(VisionError::UnsupportedCapability(format!(
-                "resize_window for '{window_id}' requires AXSize write permission"
-            )))
+        async fn resize_window(&self, window_id: &str, width: f64, height: f64) -> Result<()> {
+            let wid = window_id.to_string();
+            tokio::task::spawn_blocking(move || ax::resize_window(&wid, width, height))
+                .await
+                .map_err(|e| VisionError::Internal(format!("resize_window join: {e}")))?
         }
 
         async fn close_window(&self, window_id: &str) -> Result<()> {
-            Err(VisionError::UnsupportedCapability(format!(
-                "close_window for '{window_id}' requires AXCloseButton press"
-            )))
+            let wid = window_id.to_string();
+            tokio::task::spawn_blocking(move || ax::close_window(&wid))
+                .await
+                .map_err(|e| VisionError::Internal(format!("close_window join: {e}")))?
         }
     }
 
@@ -202,14 +213,15 @@ mod backend {
     #[async_trait]
     impl PlatformBackend for MacosPlatformBackend {
         fn capabilities(&self) -> PlatformCapabilities {
+            let langs = self.ocr.supported_languages();
             PlatformCapabilities {
                 os: "macos".into(),
                 display_server: "quartz-coregraphics".into(),
                 zero_copy_capture: quartz::has_screen_recording_permission(),
                 occluded_window_capture: quartz::has_screen_recording_permission(),
                 background_a11y_invoke: ax::is_accessibility_trusted(),
-                native_ocr: false,
-                native_ocr_languages: vec![],
+                native_ocr: !langs.is_empty(),
+                native_ocr_languages: langs,
                 unicode_input: true,
                 clipboard_image: false,
             }
@@ -244,13 +256,14 @@ mod backend {
         }
 
         fn native_ocr(&self) -> Option<&dyn NativeOcrEngine> {
-            None
+            Some(&self.ocr)
         }
 
         async fn doctor(&self) -> DoctorReport {
             let ax_ok = ax::is_accessibility_trusted();
             let scr_ok = quartz::has_screen_recording_permission();
             let secure_ok = quartz::ensure_not_secure_input().is_ok();
+            let vision_langs = self.ocr.supported_languages();
             let checks = vec![
                 DoctorCheck {
                     name: "tcc_accessibility".into(),
@@ -284,6 +297,19 @@ mod backend {
                     } else {
                         "Secure Event Input is active (keyboard injection blocked)".into()
                     },
+                    remediation: None,
+                },
+                DoctorCheck {
+                    name: "apple_vision_ocr".into(),
+                    status: if vision_langs.is_empty() {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Ok
+                    },
+                    detail: format!(
+                        "VNRecognizeTextRequest (Accurate) supports {} language(s)",
+                        vision_langs.len()
+                    ),
                     remediation: None,
                 },
             ];

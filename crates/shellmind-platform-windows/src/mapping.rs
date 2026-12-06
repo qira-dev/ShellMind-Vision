@@ -1,7 +1,14 @@
-//! Pure-Rust Windows coordinate, handle, UIA role, and virtual-key mappings
+//! Pure-Rust Windows coordinate, handle, UIA path/role, and virtual-key mappings
 //! (compiled and unit-tested on every host OS, including Linux & macOS CI).
 
 use shellmind_core::A11yRole;
+
+/// Parsed Windows UIA element handle path (`uia://hwnd:0x1a2b/0/2` or `uia://root/0/2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaPath {
+    pub hwnd: Option<isize>,
+    pub indices: Vec<usize>,
+}
 
 /// Parses a canonical Windows `window_id` (`"hwnd:0x1234"` or `"0x1234"` or decimal) into `isize`.
 pub fn parse_hwnd_id(raw: &str) -> Option<isize> {
@@ -16,6 +23,44 @@ pub fn parse_hwnd_id(raw: &str) -> Option<isize> {
 /// Formats a Win32 `HWND` integer value into canonical `"hwnd:0x..."` format.
 pub fn format_hwnd_id(hwnd: isize) -> String {
     format!("hwnd:0x{:x}", hwnd as usize)
+}
+
+/// Formats the canonical UIA root handle ID for either a specific `HWND` or the desktop root.
+pub fn format_uia_root_handle(hwnd: Option<isize>) -> String {
+    match hwnd {
+        Some(h) if h != 0 => format!("uia://{}", format_hwnd_id(h)),
+        _ => "uia://root".into(),
+    }
+}
+
+/// Parses a UIA handle path produced by `walk_uia_tree`.
+///
+/// Supported formats:
+/// - `uia://hwnd:0x1a2b` or `uia://hwnd:0x1a2b/0/3` (window-scoped root)
+/// - `uia://root` or `uia://root/0/3` (desktop root)
+/// - Legacy `uia://0/3` (desktop root; skips leading `0`)
+pub fn parse_uia_path(raw: &str) -> Option<UiaPath> {
+    let rest = raw.strip_prefix("uia://")?;
+    let mut parts = rest.split('/');
+    let first = parts.next()?;
+
+    let hwnd = if first.starts_with("hwnd:") {
+        Some(parse_hwnd_id(first)?)
+    } else if first == "root" || first == "0" {
+        None
+    } else {
+        return None;
+    };
+
+    let mut indices = Vec::new();
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        indices.push(seg.parse::<usize>().ok()?);
+    }
+
+    Some(UiaPath { hwnd, indices })
 }
 
 /// Converts a logical desktop coordinate `(x, y)` inside the virtual desktop rect
@@ -76,19 +121,44 @@ pub fn key_name_to_vk(key: &str) -> Option<u16> {
         "return" | "enter" => 0x0D,
         "shift" => 0x10,
         "ctrl" | "control" => 0x11,
-        "alt" => 0x12,
+        "alt" | "menu" => 0x12,
         "escape" | "esc" => 0x1B,
         "space" | " " => 0x20,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
+        "pageup" | "page_up" => 0x21,
+        "pagedown" | "page_down" => 0x22,
         "end" => 0x23,
         "home" => 0x24,
         "left" | "arrowleft" => 0x25,
         "up" | "arrowup" => 0x26,
         "right" | "arrowright" => 0x27,
         "down" | "arrowdown" => 0x28,
+        "printscreen" | "print_screen" => 0x2C,
+        "insert" => 0x2D,
         "delete" => 0x2E,
-        "super" | "meta" | "win" => 0x5B,
+        "super" | "meta" | "win" | "command" | "cmd" => 0x5B,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        ";" | "semicolon" => 0xBA,
+        "=" | "equal" => 0xBB,
+        "," | "comma" => 0xBC,
+        "-" | "minus" => 0xBD,
+        "." | "period" => 0xBE,
+        "/" | "slash" => 0xBF,
+        "`" | "grave" => 0xC0,
+        "[" | "bracketleft" => 0xDB,
+        "\\" | "backslash" => 0xDC,
+        "]" | "bracketright" => 0xDD,
+        "'" | "quote" => 0xDE,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_digit() || b.is_ascii_lowercase() {
@@ -121,10 +191,48 @@ mod tests {
     }
 
     #[test]
+    fn parses_window_scoped_and_desktop_uia_paths() {
+        assert_eq!(format_uia_root_handle(Some(0x1a2b)), "uia://hwnd:0x1a2b");
+        assert_eq!(format_uia_root_handle(None), "uia://root");
+
+        assert_eq!(
+            parse_uia_path("uia://hwnd:0x1a2b/0/3"),
+            Some(UiaPath {
+                hwnd: Some(0x1a2b),
+                indices: vec![0, 3],
+            })
+        );
+        assert_eq!(
+            parse_uia_path("uia://hwnd:0x1a2b"),
+            Some(UiaPath {
+                hwnd: Some(0x1a2b),
+                indices: vec![],
+            })
+        );
+        assert_eq!(
+            parse_uia_path("uia://root/2/1"),
+            Some(UiaPath {
+                hwnd: None,
+                indices: vec![2, 1],
+            })
+        );
+        assert_eq!(
+            parse_uia_path("uia://0/2"),
+            Some(UiaPath {
+                hwnd: None,
+                indices: vec![2],
+            })
+        );
+        assert_eq!(parse_uia_path("bad://path"), None);
+    }
+
+    #[test]
     fn maps_uia_roles_and_virtual_keys() {
         assert_eq!(map_uia_control_type(50004, true), A11yRole::PasswordInput);
         assert_eq!(map_uia_control_type(50000, false), A11yRole::Button);
         assert_eq!(key_name_to_vk("Enter"), Some(0x0D));
         assert_eq!(key_name_to_vk("c"), Some(u16::from(b'C')));
+        assert_eq!(key_name_to_vk("F12"), Some(0x7B));
+        assert_eq!(key_name_to_vk("Insert"), Some(0x2D));
     }
 }

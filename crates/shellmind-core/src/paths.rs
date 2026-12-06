@@ -130,6 +130,10 @@ impl AppPaths {
     pub fn onnx_runtime_dir(&self) -> PathBuf {
         self.cache_dir.join("onnxruntime")
     }
+
+    pub fn active_languages_file(&self) -> PathBuf {
+        self.state_dir.join("active_languages.json")
+    }
 }
 
 /// Writes a secret file atomically with restrictive permissions (`0600` on Unix).

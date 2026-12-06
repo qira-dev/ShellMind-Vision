@@ -1,0 +1,36 @@
+{
+  "name": "shellmind-vision",
+  "owner": {
+    "name": "Qira-Dev",
+    "url": "https://github.com/qira-dev"
+  },
+  "metadata": {
+    "description": "100% Pure-Rust Cross-Platform Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin"
+  },
+  "plugins": [
+    {
+      "name": "shellmind-vision",
+      "source": "./",
+      "description": "100% Pure-Rust, Single-Binary Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
+      "version": "1.0.0",
+      "author": {
+        "name": "Qira-Dev",
+        "url": "https://github.com/qira-dev/ShellMind-Vision"
+      },
+      "homepage": "https://github.com/qira-dev/ShellMind-Vision",
+      "repository": "https://github.com/qira-dev/ShellMind-Vision",
+      "license": "Apache-2.0",
+      "category": "automation",
+      "keywords": [
+        "vision",
+        "ocr",
+        "accessibility",
+        "computer-use",
+        "svg",
+        "mcp",
+        "rust",
+        "cross-platform"
+      ]
+    }
+  ]
+}

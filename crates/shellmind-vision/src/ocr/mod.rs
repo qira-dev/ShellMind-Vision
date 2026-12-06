@@ -1,5 +1,8 @@
 pub mod models;
+pub mod onnx_ppocr;
 pub mod tesseract;
+
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,8 @@ use shellmind_core::{
     VisionError,
 };
 use shellmind_platform::NativeOcrEngine;
+
+pub use onnx_ppocr::{OnnxEngineStatus, OnnxPpOcrEngine};
 
 /// Result of a routed OCR pass including provenance (`engine_used`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -30,20 +35,28 @@ pub struct TextMatch {
 /// Script-aware 3-Tier Hybrid OCR Router:
 /// 1. Tier 1 — OS-Native OCR (`VNRecognizeTextRequest` / `Windows.Media.Ocr`) **only** when
 ///    `supported_languages()` covers **every** requested language (never silently drops Bengali/Indic!).
-/// 2. Tier 2 — Dynamically loaded ONNX PP-OCRv5/v6 (when runtime & models are installed in cache).
+/// 2. Tier 2 — Dynamically loaded ONNX PP-OCRv4/v5 (`ort` `load-dynamic`) when runtime & models exist.
 /// 3. Tier 3 — Tesseract fallback (123+ languages) with bounded concurrency and explicit error reporting.
 #[derive(Debug)]
 pub struct OcrRouter {
     paths: AppPaths,
+    onnx: Arc<OnnxPpOcrEngine>,
     tesseract: tesseract::TesseractFallback,
 }
 
 impl OcrRouter {
     pub fn new(paths: AppPaths) -> Self {
+        let onnx = Arc::new(OnnxPpOcrEngine::new(paths.clone()));
         Self {
             paths,
+            onnx,
             tesseract: tesseract::TesseractFallback::new(2),
         }
+    }
+
+    /// Returns readiness status of the dynamically loaded Tier-2 ONNX PP-OCR engine.
+    pub fn onnx_status(&self) -> OnnxEngineStatus {
+        self.onnx.status()
     }
 
     /// Returns true if `native` explicitly supports every language in `requested`.
@@ -55,10 +68,22 @@ impl OcrRouter {
             .collect();
         requested.iter().all(|lang| {
             let norm = normalize_lang_code(lang);
-            supported
-                .iter()
-                .any(|sup| sup == &norm || sup.starts_with(&format!("{norm}-")))
+            let bcp = iso639_2_to_primary_bcp47(&norm);
+            supported.iter().any(|sup| {
+                sup == &norm
+                    || sup.starts_with(&format!("{norm}-"))
+                    || sup == bcp
+                    || sup.starts_with(&format!("{bcp}-"))
+            })
         })
+    }
+
+    async fn run_onnx(&self, frame: &CapturedFrame) -> Result<Vec<OcrBlock>> {
+        let engine = self.onnx.clone();
+        let frame_clone = frame.clone();
+        tokio::task::spawn_blocking(move || engine.recognize_blocking(&frame_clone))
+            .await
+            .map_err(|e| VisionError::OcrEngineFailed(format!("ONNX OCR task join failed: {e}")))?
     }
 
     /// Executes OCR on an in-memory `CapturedFrame` using the script-aware routing contract.
@@ -98,10 +123,15 @@ impl OcrRouter {
                     blocks,
                 })
             }
-            OcrEngineKind::Onnx => Err(VisionError::OcrEngineFailed(format!(
-                "ONNX PP-OCR runtime/models not installed in '{}' — install via `ensure_language` or use `ocr_engine: \"auto\"`",
-                self.paths.onnx_runtime_dir().display()
-            ))),
+            OcrEngineKind::Onnx => {
+                let blocks = self.run_onnx(frame).await?;
+                Ok(OcrOutcome {
+                    engine_used: OcrEngineKind::Onnx,
+                    engine_name: "onnx-ppocr".into(),
+                    languages: langs,
+                    blocks,
+                })
+            }
             OcrEngineKind::Tesseract => {
                 let blocks = self
                     .tesseract
@@ -129,7 +159,27 @@ impl OcrRouter {
                             });
                         }
                         Err(err) => {
-                            tracing::warn!("native OCR failed, falling back to Tesseract: {err}");
+                            tracing::warn!(
+                                "native OCR failed, falling back to ONNX/Tesseract: {err}"
+                            );
+                        }
+                    }
+                }
+
+                // Tier 2: Dynamically loaded ONNX PP-OCR ONLY when installed AND its dictionary
+                // covers every requested script (never drops Bengali/Indic on English-only models!).
+                if self.onnx.is_ready() && self.onnx.covers_languages(&langs) {
+                    match self.run_onnx(frame).await {
+                        Ok(blocks) => {
+                            return Ok(OcrOutcome {
+                                engine_used: OcrEngineKind::Onnx,
+                                engine_name: "onnx-ppocr".into(),
+                                languages: langs,
+                                blocks,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("ONNX PP-OCR failed, falling back to Tesseract: {err}");
                         }
                     }
                 }
@@ -264,10 +314,53 @@ pub fn normalize_lang_code(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "en" | "en-us" | "en-gb" | "english" => "eng".into(),
         "bn" | "bn-bd" | "bn-in" | "bengali" | "bangla" => "ben".into(),
-        "hi" | "hindi" => "hin".into(),
-        "ja" | "japanese" => "jpn".into(),
-        "zh" | "zh-cn" | "chinese" => "chi_sim".into(),
-        "ar" | "arabic" => "ara".into(),
+        "hi" | "hi-in" | "hindi" => "hin".into(),
+        "ja" | "ja-jp" | "japanese" => "jpn".into(),
+        "ko" | "ko-kr" | "korean" => "kor".into(),
+        "zh" | "zh-cn" | "zh-hans" | "chinese" => "chi_sim".into(),
+        "zh-tw" | "zh-hk" | "zh-hant" => "chi_tra".into(),
+        "ar" | "ar-sa" | "arabic" => "ara".into(),
+        "de" | "de-de" | "german" => "deu".into(),
+        "fr" | "fr-fr" | "french" => "fra".into(),
+        "es" | "es-es" | "spanish" => "spa".into(),
+        "it" | "it-it" | "italian" => "ita".into(),
+        "pt" | "pt-br" | "pt-pt" | "portuguese" => "por".into(),
+        "ru" | "ru-ru" | "russian" => "rus".into(),
+        "uk" | "uk-ua" | "ukrainian" => "ukr".into(),
+        "th" | "th-th" | "thai" => "tha".into(),
+        "vi" | "vi-vn" | "vietnamese" => "vie".into(),
+        "tr" | "tr-tr" | "turkish" => "tur".into(),
+        "pl" | "pl-pl" | "polish" => "pol".into(),
+        "nl" | "nl-nl" | "dutch" => "nld".into(),
+        "ur" | "urdu" => "urd".into(),
+        "ta" | "tamil" => "tam".into(),
+        "te" | "telugu" => "tel".into(),
         other => other.to_string(),
+    }
+}
+
+fn iso639_2_to_primary_bcp47(iso: &str) -> &str {
+    match iso {
+        "eng" => "en",
+        "ben" => "bn",
+        "hin" => "hi",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "chi_sim" => "zh-hans",
+        "chi_tra" => "zh-hant",
+        "ara" => "ar",
+        "deu" => "de",
+        "fra" => "fr",
+        "spa" => "es",
+        "ita" => "it",
+        "por" => "pt",
+        "rus" => "ru",
+        "ukr" => "uk",
+        "tha" => "th",
+        "vie" => "vi",
+        "tur" => "tr",
+        "pol" => "pl",
+        "nld" => "nl",
+        other => other,
     }
 }

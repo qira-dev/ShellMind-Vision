@@ -37,11 +37,31 @@ curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "Verifying SHA-256 checksum..."
-(cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -)
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -)
+else
+  (cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS.txt | shasum -a 256 -c -)
+fi
 
 mkdir -p "$INSTALL_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR"
 chmod +x "${INSTALL_DIR}/shellmind-vision"
 
-echo "Installed shellmind-vision to ${INSTALL_DIR}/shellmind-vision"
-"${INSTALL_DIR}/shellmind-vision" doctor || true
+BIN="${INSTALL_DIR}/shellmind-vision"
+echo "Installed shellmind-vision to ${BIN}"
+
+# Pre-warm default English OCR model on Linux (macOS uses Apple Vision natively for English).
+if [ "$OS" = "Linux" ]; then
+  echo "Provisioning default English (eng) OCR model..."
+  "$BIN" lang add eng >/dev/null 2>&1 || true
+fi
+
+# Start singleton daemon and print live diagnostics.
+"$BIN" up || true
+"$BIN" doctor || true
+
+echo ""
+echo "Next step — install MCP + Skills + Rules into your AI coding host:"
+echo "  shellmind-vision install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
+echo "Add any secondary OCR language on demand (124+ supported):"
+echo "  shellmind-vision lang add ben   # Bengali (auto-activates ben+eng)"

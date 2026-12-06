@@ -7,21 +7,66 @@ use shellmind_core::{
     Result, VisionError,
 };
 use shellmind_platform::{A11yAction, A11yWalkOptions, A11yWalkResult};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETOBJECT,
 };
 use windows::core::BSTR;
 
-use crate::mapping::{map_uia_control_type, parse_hwnd_id};
+use crate::mapping::{format_uia_root_handle, map_uia_control_type, parse_hwnd_id, parse_uia_path};
 
-/// Bounded COM MTA UIA tree walker (runs inside a dedicated `spawn_blocking` MTA thread).
+/// Triggers Chromium/Electron/WebView2 accessibility activation on `hwnd` via `WM_GETOBJECT`
+/// with a strict 200ms abort-if-hung timeout so hung windows never stall the walker.
+fn trigger_electron_uia_activation(hwnd: HWND) {
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_GETOBJECT,
+            WPARAM(0),
+            LPARAM(OBJID_CLIENT.0 as isize),
+            SMTO_ABORTIFHUNG,
+            200,
+            None,
+        );
+    }
+}
+
+/// Builds a batched COM [`IUIAutomationCacheRequest`] fetching all node properties in a single
+/// cross-process COM roundtrip per visited element.
+unsafe fn build_cache_request(uia: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = uia
+            .CreateCacheRequest()
+            .map_err(|e| VisionError::Internal(format!("UIA CreateCacheRequest failed: {e}")))?;
+        let _ = req.AddProperty(UIA_NamePropertyId);
+        let _ = req.AddProperty(UIA_ControlTypePropertyId);
+        let _ = req.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = req.AddProperty(UIA_ProcessIdPropertyId);
+        let _ = req.AddProperty(UIA_IsEnabledPropertyId);
+        let _ = req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+        let _ = req.AddProperty(UIA_IsOffscreenPropertyId);
+        let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
+        let _ = req.AddPattern(UIA_ValuePatternId);
+        let _ = req.AddProperty(UIA_ValueValuePropertyId);
+        Ok(req)
+    }
+}
+
+/// Bounded COM MTA UIA tree walker using batched `IUIAutomationCacheRequest` and automatic
+/// Chromium/Electron `WM_GETOBJECT` activation (runs inside a dedicated `spawn_blocking` MTA thread).
 pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Result<A11yWalkResult> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -30,16 +75,26 @@ pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resu
                 VisionError::Internal(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
             })?;
 
-        let root_el = if let Some(wid) = window_id
+        let cache_req = build_cache_request(&uia)?;
+
+        let (root_el, root_handle_id) = if let Some(wid) = window_id
             && let Some(raw_hwnd) = parse_hwnd_id(wid)
         {
-            uia.ElementFromHandle(HWND(raw_hwnd as *mut core::ffi::c_void))
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            trigger_electron_uia_activation(hwnd);
+            let el = uia
+                .ElementFromHandleBuildCache(hwnd, &cache_req)
                 .map_err(|e| {
-                    VisionError::WindowNotFound(format!("UIA ElementFromHandle failed: {e}"))
-                })?
+                    VisionError::WindowNotFound(format!(
+                        "UIA ElementFromHandleBuildCache failed: {e}"
+                    ))
+                })?;
+            (el, format_uia_root_handle(Some(raw_hwnd)))
         } else {
-            uia.GetRootElement()
-                .map_err(|e| VisionError::Internal(format!("UIA GetRootElement failed: {e}")))?
+            let el = uia.GetRootElementBuildCache(&cache_req).map_err(|e| {
+                VisionError::Internal(format!("UIA GetRootElementBuildCache failed: {e}"))
+            })?;
+            (el, format_uia_root_handle(None))
         };
 
         let walker = uia
@@ -55,7 +110,14 @@ pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resu
             deadline: Instant::now() + Duration::from_millis(options.deadline_ms.max(200)),
         };
 
-        let root = walk_element(&walker, &root_el, "uia://0", 0, &mut state);
+        let root = walk_element(
+            &walker,
+            &cache_req,
+            &root_el,
+            &root_handle_id,
+            0,
+            &mut state,
+        );
         Ok(A11yWalkResult {
             root,
             node_count: state.node_count,
@@ -66,7 +128,7 @@ pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resu
 }
 
 /// Silent background COM UIA pattern invoker (`Invoke`, `Value`, `Toggle`, `SelectionItem`,
-/// `ExpandCollapse`, `SetFocus`) with stale-node fingerprint verification.
+/// `ExpandCollapse`, `SetFocus`) with HWND-aware root resolution and stale-node fingerprint verification.
 pub fn invoke_uia_node(
     handle: &NativeHandle,
     fingerprint: &ElementFingerprint,
@@ -80,15 +142,25 @@ pub fn invoke_uia_node(
             .ControlViewWalker()
             .map_err(|e| VisionError::Internal(format!("UIA walker failed: {e}")))?;
 
-        let path_indices = parse_uia_path(&handle.handle_id).ok_or_else(|| {
+        let path = parse_uia_path(&handle.handle_id).ok_or_else(|| {
             VisionError::InvalidInput(format!("invalid UIA handle_id '{}'", handle.handle_id))
         })?;
 
-        let mut current = uia
-            .GetRootElement()
-            .map_err(|e| VisionError::Internal(format!("UIA root failed: {e}")))?;
+        let mut current = if let Some(raw_hwnd) = path.hwnd {
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            trigger_electron_uia_activation(hwnd);
+            uia.ElementFromHandle(hwnd).map_err(|_| {
+                VisionError::StaleElementRef(format!(
+                    "target window handle '{}' no longer exists",
+                    handle.handle_id
+                ))
+            })?
+        } else {
+            uia.GetRootElement()
+                .map_err(|e| VisionError::Internal(format!("UIA root failed: {e}")))?
+        };
 
-        for &child_idx in path_indices.iter().skip(1) {
+        for child_idx in path.indices {
             let mut child = walker
                 .GetFirstChildElement(&current)
                 .map_err(|_| VisionError::StaleElementRef(handle.handle_id.clone()))?;
@@ -188,105 +260,108 @@ struct WalkState {
 
 unsafe fn walk_element(
     walker: &IUIAutomationTreeWalker,
+    cache_req: &IUIAutomationCacheRequest,
     el: &IUIAutomationElement,
     handle_id: &str,
     depth: usize,
     state: &mut WalkState,
 ) -> A11yNode {
-    state.node_count += 1;
+    unsafe {
+        state.node_count += 1;
 
-    let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-    let ctrl_type = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-    let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-    let role = map_uia_control_type(ctrl_type, is_pw);
-    let pid = el.CurrentProcessId().unwrap_or(0).max(0) as u32;
-    let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
-    let focused = el
-        .CurrentHasKeyboardFocus()
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
-    let offscreen = el
-        .CurrentIsOffscreen()
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
+        let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+        let ctrl_type = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+        let is_pw = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+        let role = map_uia_control_type(ctrl_type, is_pw);
+        let pid = el.CachedProcessId().unwrap_or(0).max(0) as u32;
+        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let focused = el
+            .CachedHasKeyboardFocus()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
 
-    let bounds = el.CurrentBoundingRectangle().ok().and_then(|r| {
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        (w > 0 && h > 0).then(|| {
-            LogicalRect::new(
-                f64::from(r.left),
-                f64::from(r.top),
-                f64::from(w),
-                f64::from(h),
-            )
-        })
-    });
+        let bounds = el.CachedBoundingRectangle().ok().and_then(|r| {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            (w > 0 && h > 0).then(|| {
+                LogicalRect::new(
+                    f64::from(r.left),
+                    f64::from(r.top),
+                    f64::from(w),
+                    f64::from(h),
+                )
+            })
+        });
 
-    let value = el
-        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        .ok()
-        .and_then(|vp| vp.CurrentValue().ok())
-        .map(|b| b.to_string());
+        let value = if is_pw {
+            None
+        } else {
+            el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CachedValue().ok())
+                .map(|b| b.to_string())
+        };
 
-    let mut children = Vec::new();
-    if depth < state.max_depth && state.node_count < state.max_nodes {
-        if Instant::now() >= state.deadline {
-            state.timed_out = true;
-        } else if let Ok(mut child) = walker.GetFirstChildElement(el) {
-            let mut idx = 0_usize;
-            loop {
-                if Instant::now() >= state.deadline {
-                    state.timed_out = true;
-                    break;
-                }
-                if state.node_count >= state.max_nodes {
-                    state.truncated = true;
-                    break;
-                }
-                let child_id = format!("{handle_id}/{idx}");
-                children.push(walk_element(walker, &child, &child_id, depth + 1, state));
-                idx += 1;
-                match walker.GetNextSiblingElement(&child) {
-                    Ok(next) => child = next,
-                    Err(_) => break,
+        let mut children = Vec::new();
+        if depth < state.max_depth && state.node_count < state.max_nodes {
+            if Instant::now() >= state.deadline {
+                state.timed_out = true;
+            } else if let Ok(mut child) = walker.GetFirstChildElementBuildCache(el, cache_req) {
+                let mut idx = 0_usize;
+                loop {
+                    if Instant::now() >= state.deadline {
+                        state.timed_out = true;
+                        break;
+                    }
+                    if state.node_count >= state.max_nodes {
+                        state.truncated = true;
+                        break;
+                    }
+                    let child_id = format!("{handle_id}/{idx}");
+                    children.push(walk_element(
+                        walker,
+                        cache_req,
+                        &child,
+                        &child_id,
+                        depth + 1,
+                        state,
+                    ));
+                    idx += 1;
+                    match walker.GetNextSiblingElementBuildCache(&child, cache_req) {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
                 }
             }
+        } else {
+            state.truncated = true;
         }
-    } else {
-        state.truncated = true;
-    }
 
-    A11yNode {
-        uid: handle_id.to_string(),
-        role,
-        name,
-        value,
-        description: None,
-        states: A11yState {
-            enabled,
-            focused,
-            visible: !offscreen,
-            checked: None,
-            expanded: None,
-            selected: None,
-            editable: role == shellmind_core::A11yRole::TextInput || is_pw,
-            password: is_pw,
-        },
-        bounds,
-        native_handle: Some(NativeHandle {
-            id_space: IdSpace::Uia,
-            handle_id: handle_id.to_string(),
-            pid,
-            supported_actions: vec!["press".into(), "focus".into(), "set_value".into()],
-        }),
-        children,
+        A11yNode {
+            uid: handle_id.to_string(),
+            role,
+            name,
+            value,
+            description: None,
+            states: A11yState {
+                enabled,
+                focused,
+                visible: !offscreen,
+                checked: None,
+                expanded: None,
+                selected: None,
+                editable: role == shellmind_core::A11yRole::TextInput || is_pw,
+                password: is_pw,
+            },
+            bounds,
+            native_handle: Some(NativeHandle {
+                id_space: IdSpace::Uia,
+                handle_id: handle_id.to_string(),
+                pid,
+                supported_actions: vec!["press".into(), "focus".into(), "set_value".into()],
+            }),
+            children,
+        }
     }
-}
-
-fn parse_uia_path(raw: &str) -> Option<Vec<usize>> {
-    let rest = raw.strip_prefix("uia://")?;
-    rest.split('/')
-        .map(|seg| seg.parse::<usize>().ok())
-        .collect()
 }

@@ -33,9 +33,17 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Expand-Archive -Path $ArchivePath -DestinationPath $InstallDir -Force
-    Write-Host "Installed shellmind-vision.exe to $InstallDir"
+    $Bin = Join-Path $InstallDir "shellmind-vision.exe"
+    Write-Host "Installed shellmind-vision.exe to $Bin"
 
-    & (Join-Path $InstallDir "shellmind-vision.exe") doctor
+    try { & $Bin up } catch {}
+    try { & $Bin doctor } catch {}
+
+    Write-Host ""
+    Write-Host "Next step - install MCP + Skills + Rules into your AI coding host:"
+    Write-Host "  shellmind-vision.exe install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
+    Write-Host "Add any secondary OCR language on demand (124+ supported):"
+    Write-Host "  shellmind-vision.exe lang add ben   # Bengali (auto-activates ben+eng)"
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }

@@ -13,6 +13,8 @@ pub mod launcher;
 #[cfg(target_os = "linux")]
 pub mod monitors;
 #[cfg(target_os = "linux")]
+pub mod portal_input;
+#[cfg(target_os = "linux")]
 pub mod session;
 #[cfg(target_os = "linux")]
 pub mod wm;
@@ -36,12 +38,16 @@ mod backend {
         PlatformCapabilities, ScreenCapturer, WindowManager,
     };
 
-    use crate::{a11y, capture, clipboard, input, launcher, monitors, session::LinuxSession, wm};
+    use crate::{
+        a11y, capture, clipboard, input, launcher, monitors, portal_input::PortalInputManager,
+        session::LinuxSession, wm,
+    };
 
     /// First-class 100% Pure-Rust Linux implementation of [`PlatformBackend`].
     #[derive(Debug)]
     pub struct LinuxPlatformBackend {
         session: LinuxSession,
+        portal_input: PortalInputManager,
     }
 
     impl Default for LinuxPlatformBackend {
@@ -54,6 +60,7 @@ mod backend {
         pub fn new() -> Self {
             Self {
                 session: LinuxSession::discover(),
+                portal_input: PortalInputManager::new(),
             }
         }
 
@@ -132,7 +139,15 @@ mod backend {
             kind: ClickKind,
             modifiers: &[Modifier],
         ) -> Result<()> {
-            input::click(&self.session, point, button, kind, modifiers).await
+            input::click(
+                &self.session,
+                &self.portal_input,
+                point,
+                button,
+                kind,
+                modifiers,
+            )
+            .await
         }
 
         async fn drag(
@@ -142,19 +157,27 @@ mod backend {
             button: MouseButton,
             duration_ms: u64,
         ) -> Result<()> {
-            input::drag(&self.session, from, to, button, duration_ms).await
+            input::drag(
+                &self.session,
+                &self.portal_input,
+                from,
+                to,
+                button,
+                duration_ms,
+            )
+            .await
         }
 
         async fn scroll(&self, point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
-            input::scroll(&self.session, point, delta_x, delta_y).await
+            input::scroll(&self.session, &self.portal_input, point, delta_x, delta_y).await
         }
 
         async fn type_text(&self, text: &str) -> Result<()> {
-            input::type_text(&self.session, text).await
+            input::type_text(&self.session, &self.portal_input, text).await
         }
 
         async fn press_key(&self, chord: &KeyChord) -> Result<()> {
-            input::press_key(&self.session, chord).await
+            input::press_key(&self.session, &self.portal_input, chord).await
         }
     }
 
@@ -195,12 +218,14 @@ mod backend {
             PlatformCapabilities {
                 os: "linux".into(),
                 display_server: self.session.display_server_label(),
-                zero_copy_capture: self.session.x11_display.is_some(),
+                zero_copy_capture: self.session.dbus_address.is_some()
+                    || self.session.x11_display.is_some(),
                 occluded_window_capture: false,
                 background_a11y_invoke: self.session.dbus_address.is_some(),
                 native_ocr: false,
                 native_ocr_languages: vec![],
-                unicode_input: self.session.x11_display.is_some(),
+                unicode_input: self.session.dbus_address.is_some()
+                    || self.session.x11_display.is_some(),
                 clipboard_image: false,
             }
         }

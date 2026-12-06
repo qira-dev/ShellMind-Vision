@@ -199,7 +199,7 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
         "method": "tools/call",
         "params": {
             "name": "fill",
-            "arguments": { "ref": "@e2", "text": "km-abdullah", "snapshot_id": snap1, "verify": true }
+            "arguments": { "ref": "@e2", "text": "demo-user", "snapshot_id": snap1, "verify": true }
         }
     }))
     .await
@@ -269,7 +269,7 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
         "Hello SVG"
     );
 
-    // 9. ensure_language(list_only: true) succeeds without network access
+    // 9. ensure_language(list_only: true) and legacy {"language":"list"} report default English & 124-lang catalog
     let lang_json: Value = rpc(json!({
         "jsonrpc": "2.0",
         "id": 8,
@@ -282,4 +282,35 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     .await
     .unwrap();
     assert_eq!(lang_json["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        lang_json["result"]["structuredContent"]["status"]["default_language"],
+        "eng"
+    );
+    assert_eq!(
+        lang_json["result"]["structuredContent"]["status"]["active"],
+        json!(["eng"])
+    );
+    assert!(
+        lang_json["result"]["structuredContent"]["status"]["catalog_total"]
+            .as_u64()
+            .unwrap()
+            >= 123
+    );
+
+    let legacy_lang_json: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": { "name": "ensure_language", "arguments": { "language": "list" } }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(legacy_lang_json["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        legacy_lang_json["result"]["structuredContent"]["status"]["active"],
+        json!(["eng"])
+    );
 }

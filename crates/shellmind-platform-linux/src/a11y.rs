@@ -463,6 +463,35 @@ async fn get_bus_pid(conn: &Connection, dest: &str, timeout: Duration) -> Option
     reply.body().deserialize::<u32>().ok()
 }
 
+/// Focuses an AT-SPI2 window via `org.a11y.atspi.Component.GrabFocus`.
+pub async fn focus_atspi_window(session: &LinuxSession, window_id: &str) -> Result<()> {
+    let (dest, path) = parse_atspi_handle(window_id)
+        .ok_or_else(|| VisionError::WindowNotFound(window_id.to_string()))?;
+    let conn = connect_a11y_bus(session).await?;
+    let reply = tokio::time::timeout(
+        Duration::from_millis(800),
+        conn.call_method(
+            Some(dest.as_str()),
+            path.as_str(),
+            Some("org.a11y.atspi.Component"),
+            "GrabFocus",
+            &(),
+        ),
+    )
+    .await
+    .map_err(|_| VisionError::Timeout("AT-SPI2 GrabFocus timed out".into()))?
+    .map_err(|e| VisionError::Internal(format!("AT-SPI2 GrabFocus failed: {e}")))?;
+
+    let ok: bool = reply.body().deserialize().unwrap_or(true);
+    if ok {
+        Ok(())
+    } else {
+        Err(VisionError::Internal(format!(
+            "AT-SPI2 GrabFocus returned false for '{window_id}'"
+        )))
+    }
+}
+
 /// Maps AT-SPI2 `AtspiRole` numeric codes to normalized [`A11yRole`].
 const fn map_atspi_role(code: u32) -> A11yRole {
     match code {

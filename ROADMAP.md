@@ -114,6 +114,30 @@
 
 ---
 
+### Phase 7 — Universal Multi-Host Plugin Package & Gate 0 Auto-Language Architecture
+**Objective:** Unify the high-performance 8.7 MB Pure-Rust singleton engine with full zero-overhead multi-host AI agent plugin packaging and bulletproof Gate 0 multilingual OCR onboarding (English default + automatic on-demand secondary language activation).
+- **Deliverables:**
+  - **Root-Level Universal Plugin Layout:**
+    - Root [`.claude-plugin/plugin.json`], [`.mcp.json`], [`SKILL.md`], [`RULE.md`], [`rules/AGENTS.md`], and progressive-disclosure [`skills/{shellmind-vision,vision-control,vision-inspect}/SKILL.md`] — zero performance overhead (`0%`), running the exact same singleton Rust daemon (`shellmind-vision stdio`).
+    - Synced host plugin bundles in `plugins/claude-plugin/`, `plugins/antigravity/`, and `plugins/manifests/` (all using singleton `stdio` proxy).
+  - **Real Multi-Host Auto-Installer (`shellmind-vision install-plugin`):**
+    - Embeds all skills and rules inside the single binary (`include_str!`), so even standalone binary installs provision complete MCP + Skills + Rules with zero Git clone required.
+    - Performs **non-destructive atomic JSON/TOML merging** into each host's real official config path:
+      - **Antigravity:** `~/.gemini/config/plugins/shellmind-vision/{plugin.json,mcp_config.json,rules/AGENTS.md,skills/*/SKILL.md}`
+      - **Claude Code:** `~/.claude.json` (`mcpServers`) + `~/.claude/skills/*/SKILL.md`
+      - **Cursor:** `~/.cursor/mcp.json` (`mcpServers`) + `~/.cursor/skills/*/SKILL.md`
+      - **Windsurf:** `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) + `~/.codeium/windsurf/skills/*/SKILL.md`
+      - **Zed:** `~/.config/zed/settings.json` (`context_servers`) + `~/.agents/skills/*/SKILL.md`
+      - **Codex:** `~/.codex/config.toml` (`[mcp_servers.shellmind-vision]`) + `~/.agents/skills/*/SKILL.md`
+  - **Gate 0 Language Engine (Zero-Error Guarantee):**
+    - Default language = English (`eng`) only (`install.sh` ensures `eng` on Linux; macOS/Windows run native OS OCR immediately).
+    - Persisted `active_languages.json` + automatic combo resolution (`resolve_effective_languages`, capped at `<= 3` models): calling `ensure_language({"language": "ben"})` downloads `ben.traineddata` (+ companion `eng.traineddata` so `TESSDATA_PREFIX` never breaks!), invalidates caches, and automatically activates `["ben", "eng"]` for all subsequent `observe_ui`, `screenshot_and_ocr`, `inspect_image_ocr`, and `find_text_in_image` calls.
+    - Full backward-compatible `ensure_language` schema (`language: "list" | "ben" | "ben+eng" | "all"` AND `languages: [...]`, `list_only: bool`) + ergonomic CLI (`shellmind-vision lang list`, `shellmind-vision lang add ben`, `shellmind-vision lang active`).
+    - Smart `TesseractFallback` `TESSDATA_PREFIX` guard (only overrides when all requested `.traineddata` files exist and pass size check).
+- **Exit Gate:** Unit & integration tests prove (1) default language is `["eng"]`, (2) adding `ben` activates `["ben", "eng"]` and invalidates caches, (3) `all` caps active combo at `<= 3`, (4) `TESSDATA_PREFIX` guard never breaks partial dirs, (5) `install-plugin` non-destructively merges existing JSON/TOML configs and installs all skills & rules cleanly across all 6 hosts, and (6) `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace --locked`, and release binary smoke checks pass 100%.
+
+---
+
 ## Key Risk Register & Concrete Mitigations
 
 | Risk | Affected OS | Mitigation Strategy |

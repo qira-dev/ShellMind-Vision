@@ -4,13 +4,49 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify Tag Parity & Workspace Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Git Tag Matches Cargo.toml & Plugin Manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF#refs/tags/v}"
+          CARGO_VER="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          PLUGIN_VER="$(awk -F'"' '/"version":/ {print $4; exit}' .claude-plugin/plugin.json)"
+          MARKET_VER="$(awk -F'"' '/"version":/ {print $4; exit}' .claude-plugin/marketplace.json)"
+          if [[ "${TAG_VER}" != "${CARGO_VER}" || "${TAG_VER}" != "${PLUGIN_VER}" || "${TAG_VER}" != "${MARKET_VER}" ]]; then
+            echo "Version mismatch across tag (v${TAG_VER}), Cargo.toml (${CARGO_VER}), plugin.json (${PLUGIN_VER}), marketplace.json (${MARKET_VER})" >&2
+            exit 1
+          fi
+          bash -n install.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format, Clippy & Locked Workspace Tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -19,7 +55,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
@@ -27,15 +63,15 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
             archive: zip
-          - os: windows-latest
+          - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             ext: ".exe"
             archive: zip
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
@@ -46,22 +82,55 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
       - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo build --release --locked --target ${{ matrix.target }} -p shellmind-cli
+
+      - name: Enforce stripped binary size guardrail (<= 20 MiB)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          SIZE=$(wc -c < "target/${{ matrix.target }}/release/shellmind-vision")
+          echo "Release binary size (${{ matrix.target }}): ${SIZE} bytes"
+          if [ "${SIZE}" -gt 20971520 ]; then
+            echo "::error::Binary size ${SIZE} bytes exceeds 20 MiB guardrail!"
+            exit 1
+          fi
+
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
-          tar -czf "dist/shellmind-vision-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+          VERSION="${GITHUB_REF_NAME}"
+          tar -czf "dist/shellmind-vision-${VERSION}-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" "shellmind-vision"
+
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
+          $size = (Get-Item "target\${{ matrix.target }}\release\shellmind-vision.exe").Length
+          Write-Host "Release binary size (${{ matrix.target }}): $size bytes"
+          if ($size -gt 20971520) {
+            Write-Error "Binary size $size bytes exceeds 20 MiB guardrail!"
+            exit 1
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = $env:GITHUB_REF_NAME
           Compress-Archive -Path "target/${{ matrix.target }}/release/shellmind-vision.exe" \
-            -DestinationPath "dist/shellmind-vision-${{ github.ref_name }}-${{ matrix.target }}.zip"
+            -DestinationPath "dist/shellmind-vision-$ver-${{ matrix.target }}.zip"
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -70,6 +139,7 @@ jobs:
   publish:
     name: Publish GitHub Release & SHA256SUMS
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -78,7 +148,9 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum shellmind-vision-* > SHA256SUMS.txt
+        run: |
+          sha256sum shellmind-vision-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

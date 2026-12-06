@@ -6,5 +6,6 @@ Thumbs.db
 *.log
 *.pid
 *.lock
+!Cargo.lock
 .env
 .env.*

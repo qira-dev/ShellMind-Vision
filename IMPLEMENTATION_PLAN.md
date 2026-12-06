@@ -1,7 +1,7 @@
 # ShellMind Vision — Granular Implementation Plan
 
-> **Working Directory:** `/home/km-abdullah/Work_Project/ShellMind_Vision`
-> **Toolchain:** Rust 2024 Edition (`rustc >= 1.85`, local environment verified at `rustc 1.100.0`)
+> **Workspace Root:** `.` (8-crate Pure-Rust Cargo workspace)
+> **Toolchain:** Rust 2024 Edition (`rustc >= 1.92`)
 > **Discipline:** Every milestone is verified by automated tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and real end-to-end execution before proceeding to the next sprint.
 
 ---
@@ -141,6 +141,29 @@
 3. **Release Automation & Benchmarks:**
    - Thin bootstrap installers (`install.sh` for Linux/macOS, `install.ps1` for Windows) that fetch the pinned version's pre-built binary + verify `SHA256SUMS` — zero Node.js, zero Cargo needed on end-user machines!
    - `shellmind-vision bench` measuring latency, memory, accuracy, and token savings across all 3 OSes.
+
+---
+
+### Sprint 8 — Universal Plugin Packaging & Bulletproof Gate 0 Language System (Phase 7)
+1. **Gate 0 Language Engine (`shellmind-core` + `shellmind-vision` + `shellmind-mcp` + `shellmind-cli`):**
+   - Add `AppPaths::active_languages_file()` (`state_dir/active_languages.json`).
+   - Add `resolve_effective_languages(models_dir, state_dir, requested)` in `shellmind-vision/src/ocr/models.rs`:
+     - Default = `["eng"]` when nothing extra is installed/configured.
+     - Automatically activates newly provisioned secondary languages (e.g. `["ben", "eng"]`, capped at `<= 3` models) when `requested` is empty or `["auto"]`.
+     - Ensures companion `eng.traineddata` is present in `models_dir` whenever a non-English model is downloaded (copying from system tessdata if available, else downloading) so `TESSDATA_PREFIX=models_dir` never fails on `ben+eng`.
+   - Harden `TesseractFallback` to set `TESSDATA_PREFIX=models_dir` only when every requested language's `.traineddata` (`>= 10_000` bytes) is present in `models_dir`.
+   - Upgrade `EnsureLanguageArgs` in `shellmind-mcp/src/schemas.rs` to accept BOTH legacy `language: Option<String>` (`"list"`, `"status"`, `"ben"`, `"ben+eng"`, `"all"`) and `languages: Vec<String>`, `list_only: bool`, `set_active: Option<bool>`.
+   - Wire `resolve_effective_languages` into `observe_ui`, `screenshot_and_ocr`, `inspect_image_ocr`, and `find_text_in_image` inside `shellmind-mcp/src/handlers.rs`.
+   - Upgrade `shellmind-vision lang` CLI to support `lang list`, `lang add <codes|all>`, `lang active`, `lang --list`, `lang --catalog`.
+2. **Root-Level Universal Plugin & Embedded Skills/Rules:**
+   - Create root `.claude-plugin/plugin.json`, `.mcp.json`, `SKILL.md`, `RULE.md`, `rules/AGENTS.md`, `skills/shellmind-vision/SKILL.md`, `skills/vision-control/SKILL.md`, `skills/vision-inspect/SKILL.md`.
+   - Sync `plugins/claude-plugin/`, `plugins/antigravity/`, and `plugins/manifests/` (all using singleton `stdio` proxy).
+   - Embed skills & rules via `include_str!` inside `shellmind-cli` and upgrade `install-plugin` with **real official host paths** + **non-destructive atomic JSON/TOML merging** for Antigravity, Claude Code, Cursor, Windsurf, Zed, and Codex!
+   - Update `install.sh` & `install.ps1` to pre-warm default `eng` (Linux), start the daemon, run `doctor`, and print exact plugin setup instructions.
+3. **Verification Gate:**
+   - Unit tests for Gate 0 auto-combo (`eng` default -> `ben` adds `ben+eng` -> `all` caps `<= 3` -> `eng` resets -> legacy `language` string parsing -> `TESSDATA_PREFIX` partial dir guard).
+   - Unit tests for non-destructive JSON/TOML merge & full plugin file layout generation in isolated temp directories for all 6 hosts.
+   - `cargo fmt --all -- --check`, `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, release binary build (`< 20 MB`), and live `lang`/`install-plugin --dry-run`/`stdio` smoke tests.
 
 ---
 

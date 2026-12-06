@@ -12,9 +12,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "Apache-2.0"
 authors = ["ShellMind Contributors"]
 repository = "https://github.com/qira-dev/ShellMind-Vision"
@@ -69,8 +69,10 @@ serde_yaml = "0.9"
 schemars = { version = "0.8", features = ["chrono"] }
 toml = "0.8"
 
-# Imaging, SVG & Hashing
+# Imaging, SVG, ML & Hashing
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-17"] }
 roxmltree = "0.20"
 kurbo = "0.11"
 sha2 = "0.10"
@@ -115,10 +117,14 @@ windows = { version = "0.58", features = [
     "Globalization",
 ] }
 
-# macOS Native Backend (CoreGraphics + CoreFoundation + AXUIElement)
+# macOS Native Backend (CoreGraphics + CoreFoundation + AXUIElement + Apple Vision OCR)
 core-graphics = "0.24"
 core-foundation = "0.10"
 accessibility-sys = "0.1"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSRange", "NSString"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
 
 [profile.release]
 lto = "thin"

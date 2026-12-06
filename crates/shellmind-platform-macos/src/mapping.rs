@@ -1,7 +1,15 @@
-//! Pure-Rust macOS `CGWindowID`, `AXRole`, and `CGKeyCode` mappings
-//! (compiled and unit-tested on every host OS, including Linux & Windows CI).
+//! Pure-Rust macOS `CGWindowID`, `AXRole`, `AXPath`, Apple Vision coordinate/locale,
+//! and `CGKeyCode` mappings (compiled and unit-tested on every host OS, including Linux & Windows CI).
 
-use shellmind_core::A11yRole;
+use shellmind_core::{A11yRole, PhysicalRect};
+
+/// Parsed macOS AX element path (`ax://<pid>/0/1` or `ax://<pid>/win/<win_idx>/0/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxPath {
+    pub pid: u32,
+    pub window_index: Option<usize>,
+    pub child_indices: Vec<usize>,
+}
 
 /// Parses a canonical macOS `window_id` (`"cg:12345"` or `"12345"`) into `u32`.
 pub fn parse_cg_window_id(raw: &str) -> Option<u32> {
@@ -11,6 +19,31 @@ pub fn parse_cg_window_id(raw: &str) -> Option<u32> {
 
 pub fn format_cg_window_id(wid: u32) -> String {
     format!("cg:{wid}")
+}
+
+/// Parses an `ax://` element path produced by `walk_ax_tree`.
+pub fn parse_ax_path(raw: &str) -> Option<AxPath> {
+    let rest = raw.strip_prefix("ax://")?;
+    let mut parts = rest.split('/').peekable();
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let window_index = if parts.peek() == Some(&"win") {
+        let _ = parts.next();
+        Some(parts.next()?.parse::<usize>().ok()?)
+    } else {
+        None
+    };
+    let mut child_indices = Vec::new();
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        child_indices.push(seg.parse::<usize>().ok()?);
+    }
+    Some(AxPath {
+        pid,
+        window_index,
+        child_indices,
+    })
 }
 
 /// Maps macOS `AXRole` / `AXSubrole` strings to normalized [`A11yRole`].
@@ -48,6 +81,96 @@ pub fn map_ax_role(role: &str, subrole: Option<&str>) -> A11yRole {
     }
 }
 
+/// Converts an Apple Vision normalized bounding box (origin at bottom-left, `[0.0, 1.0]`)
+/// into top-left origin pixel coordinates [`PhysicalRect`].
+pub fn vision_norm_bbox_to_physical(
+    norm_x: f64,
+    norm_y: f64,
+    norm_w: f64,
+    norm_h: f64,
+    img_w: u32,
+    img_h: u32,
+) -> PhysicalRect {
+    let fw = f64::from(img_w);
+    let fh = f64::from(img_h);
+    let x = (norm_x * fw).clamp(0.0, fw);
+    let y = ((1.0 - norm_y - norm_h) * fh).clamp(0.0, fh);
+    let w = (norm_w * fw).clamp(1.0, (fw - x).max(1.0));
+    let h = (norm_h * fh).clamp(1.0, (fh - y).max(1.0));
+    PhysicalRect::new(
+        x.round() as i32,
+        y.round() as i32,
+        w.round().max(1.0) as u32,
+        h.round().max(1.0) as u32,
+    )
+}
+
+/// Splits text into whitespace-delimited words with exact UTF-16 `(start, length)` ranges
+/// suitable for `NSRange` in `VNRecognizedText::boundingBoxForRange_error`.
+pub fn utf16_word_ranges(text: &str) -> Vec<(&str, usize, usize)> {
+    let mut out = Vec::new();
+    let mut utf16_pos = 0_usize;
+    let mut word_byte_start: Option<usize> = None;
+    let mut word_utf16_start = 0_usize;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let u16_len = ch.len_utf16();
+        if ch.is_whitespace() {
+            if let Some(bs) = word_byte_start.take() {
+                let slice = &text[bs..byte_idx];
+                out.push((slice, word_utf16_start, utf16_pos - word_utf16_start));
+            }
+        } else if word_byte_start.is_none() {
+            word_byte_start = Some(byte_idx);
+            word_utf16_start = utf16_pos;
+        }
+        utf16_pos += u16_len;
+    }
+
+    if let Some(bs) = word_byte_start {
+        let slice = &text[bs..];
+        out.push((slice, word_utf16_start, utf16_pos - word_utf16_start));
+    }
+    out
+}
+
+/// Maps ISO-639-2 / Tesseract codes or BCP-47 hints to Apple Vision locale tags.
+pub fn map_iso_to_apple_vision_locale(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.contains('-') {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "eng" | "en" => "en-US".into(),
+        "fra" | "fre" | "fr" => "fr-FR".into(),
+        "deu" | "ger" | "de" => "de-DE".into(),
+        "spa" | "es" => "es-ES".into(),
+        "ita" | "it" => "it-IT".into(),
+        "por" | "pt" => "pt-BR".into(),
+        "chi_sim" | "zho" | "zh" => "zh-Hans".into(),
+        "chi_tra" => "zh-Hant".into(),
+        "jpn" | "ja" => "ja-JP".into(),
+        "kor" | "ko" => "ko-KR".into(),
+        "rus" | "ru" => "ru-RU".into(),
+        "ukr" | "uk" => "uk-UA".into(),
+        "tha" | "th" => "th-TH".into(),
+        "vie" | "vi" => "vi-VN".into(),
+        "ara" | "ar" => "ar-SA".into(),
+        "nld" | "nl" => "nl-NL".into(),
+        "pol" | "pl" => "pl-PL".into(),
+        "tur" | "tr" => "tr-TR".into(),
+        "swe" | "sv" => "sv-SE".into(),
+        "nor" | "nb" | "no" => "nb-NO".into(),
+        "dan" | "da" => "da-DK".into(),
+        "fin" | "fi" => "fi-FI".into(),
+        "ces" | "cs" => "cs-CZ".into(),
+        "ron" | "ro" => "ro-RO".into(),
+        "ind" | "id" => "id-ID".into(),
+        "msa" | "ms" => "ms-MY".into(),
+        other => other.to_string(),
+    }
+}
+
 /// Maps common cross-OS key names to macOS Carbon/Quartz `CGKeyCode` (`u16`).
 pub fn key_name_to_cg_keycode(key: &str) -> Option<u16> {
     let lower = key.trim().to_ascii_lowercase();
@@ -75,25 +198,56 @@ pub fn key_name_to_cg_keycode(key: &str) -> Option<u16> {
         "4" => 21,
         "6" => 22,
         "5" => 23,
+        "=" | "equal" => 24,
         "9" => 25,
         "7" => 26,
+        "-" | "minus" => 27,
         "8" => 28,
         "0" => 29,
+        "]" | "bracketright" => 30,
         "o" => 31,
         "u" => 32,
+        "[" | "bracketleft" => 33,
         "i" => 34,
         "p" => 35,
         "return" | "enter" => 36,
         "l" => 37,
         "j" => 38,
+        "'" | "quote" => 39,
         "k" => 40,
+        ";" | "semicolon" => 41,
+        "\\" | "backslash" => 42,
+        "," | "comma" => 43,
+        "/" | "slash" => 44,
         "n" => 45,
         "m" => 46,
+        "." | "period" => 47,
         "tab" => 48,
         "space" | " " => 49,
+        "`" | "grave" => 50,
         "backspace" => 51,
         "escape" | "esc" => 53,
+        "command" | "cmd" | "super" | "meta" => 55,
+        "shift" => 56,
+        "alt" | "option" => 58,
+        "ctrl" | "control" => 59,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f3" => 99,
+        "f8" => 100,
+        "f9" => 101,
+        "f11" => 103,
+        "f10" => 109,
+        "f12" => 111,
+        "home" => 115,
+        "pageup" | "page_up" => 116,
         "delete" => 117,
+        "f4" => 118,
+        "end" => 119,
+        "f2" => 120,
+        "pagedown" | "page_down" => 121,
+        "f1" => 122,
         "left" | "arrowleft" => 123,
         "right" | "arrowright" => 124,
         "down" | "arrowdown" => 125,
@@ -118,5 +272,64 @@ mod tests {
         assert_eq!(map_ax_role("AXButton", None), A11yRole::Button);
         assert_eq!(key_name_to_cg_keycode("Return"), Some(36));
         assert_eq!(key_name_to_cg_keycode("c"), Some(8));
+        assert_eq!(key_name_to_cg_keycode("F12"), Some(111));
+        assert_eq!(key_name_to_cg_keycode("PageDown"), Some(121));
+    }
+
+    #[test]
+    fn parses_ax_paths_with_and_without_window_index() {
+        assert_eq!(
+            parse_ax_path("ax://512/0/3"),
+            Some(AxPath {
+                pid: 512,
+                window_index: None,
+                child_indices: vec![0, 3],
+            })
+        );
+        assert_eq!(
+            parse_ax_path("ax://512/win/2/1/4"),
+            Some(AxPath {
+                pid: 512,
+                window_index: Some(2),
+                child_indices: vec![1, 4],
+            })
+        );
+        assert_eq!(
+            parse_ax_path("ax://512/win/0"),
+            Some(AxPath {
+                pid: 512,
+                window_index: Some(0),
+                child_indices: vec![],
+            })
+        );
+        assert_eq!(parse_ax_path("invalid"), None);
+    }
+
+    #[test]
+    fn flips_apple_vision_bottom_left_bbox_to_top_left_pixels() {
+        // Top-left quarter in Vision bottom-left space: x=0.0, y=0.75, w=0.5, h=0.25
+        let rect = vision_norm_bbox_to_physical(0.0, 0.75, 0.5, 0.25, 1000, 800);
+        assert_eq!(rect, PhysicalRect::new(0, 0, 500, 200));
+
+        // Bottom-right quarter: x=0.5, y=0.0, w=0.5, h=0.25
+        let bottom = vision_norm_bbox_to_physical(0.5, 0.0, 0.5, 0.25, 1000, 800);
+        assert_eq!(bottom, PhysicalRect::new(500, 600, 500, 200));
+    }
+
+    #[test]
+    fn computes_utf16_word_ranges_for_unicode_and_surrogate_pairs() {
+        let text = "Hello 😀 বাংলা";
+        let ranges = utf16_word_ranges(text);
+        assert_eq!(
+            ranges,
+            vec![
+                ("Hello", 0, 5),
+                ("😀", 6, 2),  // surrogate pair = 2 UTF-16 code units
+                ("বাংলা", 9, 5), // 5 BMP chars = 5 UTF-16 code units
+            ]
+        );
+        assert_eq!(map_iso_to_apple_vision_locale("eng"), "en-US");
+        assert_eq!(map_iso_to_apple_vision_locale("chi_sim"), "zh-Hans");
+        assert_eq!(map_iso_to_apple_vision_locale("fr-CA"), "fr-CA");
     }
 }

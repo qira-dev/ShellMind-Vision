@@ -1,3 +1,3 @@
 [mcp_servers.shellmind-vision]
 command = "shellmind-vision"
-args = ["stdio", "--in-process"]
+args = ["stdio"]

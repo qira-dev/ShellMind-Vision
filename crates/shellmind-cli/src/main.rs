@@ -1,24 +1,38 @@
+mod plugin_installer;
+
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use image::{Rgba, RgbaImage};
+use plugin_installer::{PluginHost, install_for_host};
 use shellmind_core::{
-    A11yRole, A11yState, AppPaths, CaptureTransform, CompactFormat, ElementSource, LogicalPoint,
-    SafetyPolicy, UiElement, UiSnapshot, sha256_hex,
+    A11yRole, A11yState, AppPaths, CaptureTransform, CheckStatus, CompactFormat, DoctorCheck,
+    ElementSource, LogicalPoint, SafetyPolicy, UiElement, UiSnapshot, sha256_hex,
 };
 use shellmind_mcp::{
     AuthConfig, HttpServerState, McpRuntime, run_stdio_http_proxy, run_stdio_in_process, serve_http,
 };
 use shellmind_platform::{MockPlatformBackend, PlatformBackend};
 use shellmind_vision::{
-    detect_visual_boxes, ensure_languages, inspect_svg_str, render_som_overlay_png,
+    allowlisted_languages, compute_auto_language_combo, detect_visual_boxes,
+    ensure_languages_with_state, inspect_svg_str, install_onnx_ppocr_models,
+    list_installed_languages, onnx_engine_status, render_som_overlay_png,
 };
 use tracing_subscriber::EnvFilter;
+
+const DEFAULT_PPOCR_DET_URL: &str =
+    "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx";
+const DEFAULT_PPOCR_REC_URL: &str =
+    "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx";
+const DEFAULT_PPOCR_KEYS_URL: &str =
+    "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,50 +67,91 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum PluginHost {
-    Claude,
-    Cursor,
-    Antigravity,
-    Windsurf,
-    Zed,
-    Codex,
-    All,
+#[derive(Debug, Subcommand)]
+enum EngineCommand {
+    /// Show OCR engine readiness (OS-Native, ONNX PP-OCR runtime/models, Tesseract catalog).
+    Status,
+    /// Download optional ONNX PP-OCR models (`det.onnx`, `rec.onnx`, `keys.txt`) into OS cache dir.
+    Install {
+        /// HTTPS URL for DBNet detection ONNX model (`det.onnx`).
+        #[arg(long, default_value = DEFAULT_PPOCR_DET_URL)]
+        det_url: String,
+        /// HTTPS URL for SVTR/CRNN recognition ONNX model (`rec.onnx`).
+        #[arg(long, default_value = DEFAULT_PPOCR_REC_URL)]
+        rec_url: String,
+        /// HTTPS URL for character dictionary (`keys.txt`).
+        #[arg(long, default_value = DEFAULT_PPOCR_KEYS_URL)]
+        keys_url: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Start the detached singleton HTTP/SSE MCP daemon (auto-restarts on binary version skew).
+    Up,
+    /// Gracefully stop the running singleton daemon (with recycled-PID safety verification).
+    Down,
+    /// Stop and restart the singleton daemon.
+    Restart,
     /// Run the foreground HTTP/SSE MCP daemon (acquires singleton OS lock).
     Serve,
-    /// Run MCP JSON-RPC over stdio (in-process or proxying to the singleton HTTP daemon).
+    /// Run MCP JSON-RPC over stdio (defaults to singleton HTTP daemon proxy with auto-start).
     Stdio {
-        /// Run directly in-process without connecting to the HTTP daemon.
-        #[arg(long, default_value_t = true)]
+        /// Run directly in-process without starting or proxying to the singleton HTTP daemon.
+        #[arg(long, default_value_t = false)]
         in_process: bool,
     },
     /// Check local daemon health and binary version parity.
     Status,
+    /// Inspect or tail rolling daemon logs from the OS standard log directory.
+    Logs {
+        /// Number of trailing log lines to display.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Continuously follow newly appended log lines until interrupted.
+        #[arg(short = 'f', long, default_value_t = false)]
+        follow: bool,
+    },
+    /// Inspect or install optional Tier-2 ONNX PP-OCR engine models.
+    Engine {
+        #[command(subcommand)]
+        action: EngineCommand,
+    },
     /// Run live platform & environment self-diagnostics.
     Doctor,
-    /// List or download allowlisted OCR language models into OS cache dir.
+    /// List or download allowlisted OCR language models (124 tessdata_fast languages, English default).
+    /// Supports both `lang list` / `lang active` / `lang add ben` and `lang ben --list --catalog`.
     Lang {
-        /// Language codes (e.g. `eng ben hin`).
+        /// Sub-action (`list`, `active`, `add`) and/or language codes (e.g. `add ben`, `eng ben`, or `all`).
         languages: Vec<String>,
-        /// Only list installed models without downloading.
+        /// Only list installed & active models without downloading.
         #[arg(long, default_value_t = false)]
         list: bool,
+        /// Also include the full 124-language allowlisted catalog in output.
+        #[arg(long, default_value_t = false)]
+        catalog: bool,
     },
-    /// Generate or install MCP client configs for AI coding hosts.
+    /// Install (or preview with `--dry-run`) MCP server config, skills, and rules for AI coding hosts.
     InstallPlugin {
-        /// Target AI host (`claude`, `cursor`, `antigravity`, `windsurf`, `zed`, `codex`, `all`).
+        /// Target AI host (`antigravity`, `claude`, `cursor`, `windsurf`, `zed`, `codex`, `all`).
         #[arg(long, value_enum, default_value_t = PluginHost::All)]
         target: PluginHost,
-        /// Print generated config paths and JSON without writing files.
+        /// Print generated config paths and skills without writing files.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Configure plugin entries to run `--in-process` instead of singleton daemon proxy.
+        #[arg(long, default_value_t = false)]
+        in_process: bool,
     },
     /// Run empirical local latency, SVG, contour, SoM, and token-compaction benchmarks.
     Bench,
+}
+
+#[derive(Debug, Clone)]
+struct DaemonHealth {
+    pid: Option<u32>,
+    binary_sha256: String,
+    raw: serde_json::Value,
 }
 
 fn current_binary_sha256() -> String {
@@ -147,6 +202,344 @@ fn build_backend(use_mock: bool) -> Arc<dyn PlatformBackend> {
     {
         Arc::new(MockPlatformBackend::new())
     }
+}
+
+async fn fetch_health(host: &str, port: u16) -> Option<DaemonHealth> {
+    let url = format!("http://{host}:{port}/health");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw: serde_json::Value = resp.json().await.ok()?;
+    let pid = raw
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u32);
+    let binary_sha256 = raw
+        .get("binary_sha256")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(DaemonHealth {
+        pid,
+        binary_sha256,
+        raw,
+    })
+}
+
+/// Verifies that `pid` genuinely belongs to a `shellmind-vision` executable before terminating it
+/// (prevents ever killing an unrelated process after OS PID recycling).
+fn verify_pid_is_shellmind(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            let s = exe.to_string_lossy().to_ascii_lowercase();
+            if s.contains("shellmind-vision") || s.contains("shellmind_vision") {
+                return true;
+            }
+        }
+        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+            let s = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
+            return s.contains("shellmind-vision") || s.contains("shellmind_vision");
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                s.contains("shellmind-vision") || s.contains("shellmind_vision")
+            })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                s.contains("shellmind-vision")
+            })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn send_graceful_stop(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+fn send_force_stop(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+async fn stop_daemon(paths: &AppPaths, host: &str, port: u16) -> serde_json::Value {
+    let pid_from_file = fs::read_to_string(paths.pid_file())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let pid_from_health = fetch_health(host, port).await.and_then(|h| h.pid);
+    let target_pid = pid_from_health.or(pid_from_file);
+
+    let Some(pid) = target_pid else {
+        let _ = fs::remove_file(paths.pid_file());
+        return serde_json::json!({
+            "ok": true,
+            "stopped": false,
+            "reason": "no running daemon found"
+        });
+    };
+
+    if !verify_pid_is_shellmind(pid) {
+        let _ = fs::remove_file(paths.pid_file());
+        return serde_json::json!({
+            "ok": true,
+            "stopped": false,
+            "pid": pid,
+            "reason": "stale pid file did not match a shellmind-vision process (recycled-PID guard)"
+        });
+    }
+
+    let _ = send_graceful_stop(pid);
+    let start = Instant::now();
+    let deadline = Duration::from_secs(3);
+    while start.elapsed() < deadline {
+        if !verify_pid_is_shellmind(pid) && fetch_health(host, port).await.is_none() {
+            let _ = fs::remove_file(paths.pid_file());
+            return serde_json::json!({
+                "ok": true,
+                "stopped": true,
+                "pid": pid,
+                "graceful": true,
+                "elapsed_ms": start.elapsed().as_millis()
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Escalate if the daemon did not exit within 3 seconds.
+    if verify_pid_is_shellmind(pid) {
+        let _ = send_force_stop(pid);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let _ = fs::remove_file(paths.pid_file());
+    serde_json::json!({
+        "ok": true,
+        "stopped": true,
+        "pid": pid,
+        "graceful": false,
+        "elapsed_ms": start.elapsed().as_millis()
+    })
+}
+
+async fn ensure_daemon_up(
+    paths: &AppPaths,
+    host: &str,
+    port: u16,
+    use_mock: bool,
+    bin_hash: &str,
+) -> std::result::Result<serde_json::Value, String> {
+    let start = Instant::now();
+    let mut action = "started";
+
+    if let Some(health) = fetch_health(host, port).await {
+        if health.binary_sha256 == bin_hash {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "already_running",
+                "pid": health.pid,
+                "url": format!("http://{host}:{port}"),
+                "binary_sha256": health.binary_sha256,
+                "elapsed_ms": start.elapsed().as_millis()
+            }));
+        }
+        // Version skew detected: transparently restart the stale daemon!
+        action = "restarted_version_skew";
+        let _ = stop_daemon(paths, host, port).await;
+    }
+
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed resolving current executable: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string());
+    if use_mock {
+        cmd.arg("--mock");
+    }
+    cmd.arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach the singleton daemon into its own process group so closing the parent
+        // terminal or MCP stdio client never sends SIGHUP/SIGINT to the background daemon.
+        cmd.process_group(0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning detached daemon '{}': {e}", exe.display()))?;
+    let spawned_pid = child.id();
+
+    let poll_deadline = Duration::from_secs(5);
+    while start.elapsed() < poll_deadline {
+        if let Some(health) = fetch_health(host, port).await
+            && health.binary_sha256 == bin_hash
+        {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": action,
+                "pid": health.pid.unwrap_or(spawned_pid),
+                "url": format!("http://{host}:{port}"),
+                "binary_sha256": health.binary_sha256,
+                "elapsed_ms": start.elapsed().as_millis()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    Err(format!(
+        "daemon spawned (pid {spawned_pid}) did not become healthy at http://{host}:{port}/health within 5s (inspect logs via `shellmind-vision logs`)"
+    ))
+}
+
+fn find_latest_log_file(logs_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(logs_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && name.starts_with("shellmind-vision.log")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            candidates.push((mtime, p));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+async fn handle_logs(
+    logs_dir: &Path,
+    tail_lines: usize,
+    follow: bool,
+) -> std::result::Result<(), String> {
+    let Some(log_path) = find_latest_log_file(logs_dir) else {
+        println!("No daemon log files found in '{}' yet.", logs_dir.display());
+        return Ok(());
+    };
+
+    let content = fs::read_to_string(&log_path)
+        .map_err(|e| format!("failed reading '{}': {e}", log_path.display()))?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let start_idx = all_lines.len().saturating_sub(tail_lines);
+    for line in &all_lines[start_idx..] {
+        println!("{line}");
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut pos = content.len() as u64;
+    let mut file = fs::File::open(&log_path)
+        .map_err(|e| format!("failed opening '{}' for follow: {e}", log_path.display()))?;
+    let _ = file.seek(SeekFrom::Start(pos));
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            () = tokio::time::sleep(Duration::from_millis(200)) => {
+                let mut chunk = String::new();
+                if let Ok(n) = file.read_to_string(&mut chunk)
+                    && n > 0
+                {
+                    pos += n as u64;
+                    print!("{chunk}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                } else if let Ok(meta) = fs::metadata(&log_path)
+                    && meta.len() < pos
+                {
+                    // File rotated or truncated.
+                    pos = 0;
+                    let _ = file.seek(SeekFrom::Start(0));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_benchmarks(backend: &Arc<dyn PlatformBackend>) -> serde_json::Value {
@@ -278,79 +671,19 @@ async fn run_benchmarks(backend: &Arc<dyn PlatformBackend>) -> serde_json::Value
     })
 }
 
-fn handle_install_plugin(host: PluginHost, dry_run: bool) -> serde_json::Value {
-    let bin_path = std::env::current_exe().ok().map_or_else(
-        || "shellmind-vision".to_string(),
-        |p| p.display().to_string(),
-    );
-
-    let mcp_entry = serde_json::json!({
-        "command": bin_path,
-        "args": ["stdio", "--in-process"]
-    });
-
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-
-    let targets: Vec<(&str, PathBuf)> = match host {
-        PluginHost::Claude => vec![("claude", home.join(".claude/mcp_shellmind_vision.json"))],
-        PluginHost::Cursor => vec![("cursor", home.join(".cursor/mcp_shellmind_vision.json"))],
-        PluginHost::Antigravity => vec![(
-            "antigravity",
-            home.join(".gemini/antigravity/mcp_shellmind_vision.json"),
-        )],
-        PluginHost::Windsurf => vec![(
-            "windsurf",
-            home.join(".codeium/windsurf/mcp_shellmind_vision.json"),
-        )],
-        PluginHost::Zed => vec![("zed", home.join(".config/zed/shellmind_vision.mcp.json"))],
-        PluginHost::Codex => vec![("codex", home.join(".codex/shellmind_vision.mcp.json"))],
-        PluginHost::All => vec![
-            ("claude", home.join(".claude/mcp_shellmind_vision.json")),
-            ("cursor", home.join(".cursor/mcp_shellmind_vision.json")),
-            (
-                "antigravity",
-                home.join(".gemini/antigravity/mcp_shellmind_vision.json"),
-            ),
-            (
-                "windsurf",
-                home.join(".codeium/windsurf/mcp_shellmind_vision.json"),
-            ),
-            ("zed", home.join(".config/zed/shellmind_vision.mcp.json")),
-            ("codex", home.join(".codex/shellmind_vision.mcp.json")),
-        ],
-    };
-
-    let config_doc = serde_json::json!({
-        "mcpServers": {
-            "shellmind-vision": mcp_entry
-        }
-    });
-    let serialized = serde_json::to_string_pretty(&config_doc).unwrap_or_else(|_| "{}".into());
-
-    let mut installed = Vec::new();
-    for (name, path) in targets {
-        let mut written = false;
-        if !dry_run {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            written = fs::write(&path, &serialized).is_ok();
-        }
-        installed.push(serde_json::json!({
-            "host": name,
-            "path": path.display().to_string(),
-            "written": written
-        }));
+fn parse_cli_lang_args(raw: &[String], list_flag: bool) -> (Vec<String>, bool) {
+    if list_flag || raw.is_empty() {
+        return (Vec::new(), true);
     }
-
-    serde_json::json!({
-        "ok": true,
-        "dry_run": dry_run,
-        "config": config_doc,
-        "targets": installed
-    })
+    match raw[0].trim().to_ascii_lowercase().as_str() {
+        "list" | "status" | "active" => (Vec::new(), true),
+        "add" | "install" => {
+            let rest = raw[1..].to_vec();
+            let is_list = rest.is_empty();
+            (rest, is_list)
+        }
+        _ => (raw.to_vec(), false),
+    }
 }
 
 #[tokio::main]
@@ -373,8 +706,141 @@ async fn main() {
     let bin_hash = current_binary_sha256();
 
     match cli.command {
+        Commands::Up => {
+            match ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await {
+                Ok(report) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("failed starting daemon: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Down => {
+            let report = stop_daemon(&paths, &cli.host, cli.port).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+            );
+        }
+        Commands::Restart => {
+            let stopped = stop_daemon(&paths, &cli.host, cli.port).await;
+            match ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await {
+                Ok(started) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "stop": stopped,
+                        "start": started
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("failed restarting daemon: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Logs { lines, follow } => {
+            if let Err(e) = handle_logs(&paths.logs_dir, lines, follow).await {
+                eprintln!("logs error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Engine { action } => match action {
+            EngineCommand::Status => {
+                let onnx = onnx_engine_status(&paths);
+                let caps = backend.capabilities();
+                let installed_tess = list_installed_languages(&paths.models_dir());
+                let catalog_count = allowlisted_languages().len();
+                let out = serde_json::json!({
+                    "ok": true,
+                    "native_ocr": {
+                        "available": caps.native_ocr,
+                        "languages": caps.native_ocr_languages
+                    },
+                    "onnx_ppocr": onnx,
+                    "tesseract_models": {
+                        "installed": installed_tess,
+                        "catalog_total": catalog_count,
+                        "models_dir": paths.models_dir().display().to_string()
+                    },
+                    "onnx_runtime_dir": paths.onnx_runtime_dir().display().to_string()
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                );
+            }
+            EngineCommand::Install {
+                det_url,
+                rec_url,
+                keys_url,
+            } => match install_onnx_ppocr_models(&paths, &det_url, &rec_url, &keys_url).await {
+                Ok(status) => {
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "onnx_ppocr": status,
+                        "note": if status.runtime_installed {
+                            "ONNX PP-OCR runtime and models are ready."
+                        } else {
+                            "PP-OCR models downloaded; place libonnxruntime.{so,dylib} / onnxruntime.dll into onnx_runtime_dir (or set ORT_DYLIB_PATH) to activate Tier-2 ONNX inference."
+                        }
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                    );
+                }
+                Err(e) => {
+                    eprintln!("engine install error: {e}");
+                    std::process::exit(1);
+                }
+            },
+        },
         Commands::Doctor => {
-            let report = backend.doctor().await;
+            let mut report = backend.doctor().await;
+            let onnx = onnx_engine_status(&paths);
+            report.checks.push(DoctorCheck {
+                name: "onnx_ppocr_engine".into(),
+                status: if onnx.ready {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                detail: if onnx.ready {
+                    format!(
+                        "ONNX PP-OCR ready (runtime: {})",
+                        onnx.runtime_path.unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "ONNX PP-OCR optional Tier-2 not fully installed (runtime={}, det={}, rec={}, keys={})",
+                        onnx.runtime_installed,
+                        onnx.det_model_present,
+                        onnx.rec_model_present,
+                        onnx.keys_present
+                    )
+                },
+                remediation: (!onnx.ready).then(|| {
+                    "Run `shellmind-vision engine status` or `shellmind-vision engine install` to enable Tier-2 ONNX OCR.".into()
+                }),
+            });
+            let installed = list_installed_languages(&paths.models_dir());
+            let active = compute_auto_language_combo(&paths.models_dir(), &paths.state_dir);
+            report.checks.push(DoctorCheck {
+                name: "ocr_language_models".into(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "active={active:?}, {} cached model(s) in '{}' ({} languages available in catalog)",
+                    installed.len(),
+                    paths.models_dir().display(),
+                    allowlisted_languages().len()
+                ),
+                remediation: None,
+            });
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
@@ -387,20 +853,56 @@ async fn main() {
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
             );
         }
-        Commands::Lang { languages, list } => {
-            match ensure_languages(&paths.models_dir(), &languages, list).await {
-                Ok(status) => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into())
-                ),
+        Commands::Lang {
+            languages,
+            list,
+            catalog,
+        } => {
+            let (requested, list_only) = parse_cli_lang_args(&languages, list);
+            match ensure_languages_with_state(
+                &paths.models_dir(),
+                &paths.state_dir,
+                &requested,
+                list_only,
+                true,
+            )
+            .await
+            {
+                Ok(status) => {
+                    if catalog {
+                        let all = allowlisted_languages();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "default_language": status.default_language,
+                                "active": status.active,
+                                "installed": status.installed,
+                                "downloaded": status.downloaded,
+                                "models_dir": status.models_dir,
+                                "catalog_total": all.len(),
+                                "catalog": all
+                            }))
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into())
+                        );
+                    }
+                }
                 Err(e) => {
                     eprintln!("language error: {e}");
                     std::process::exit(1);
                 }
             }
         }
-        Commands::InstallPlugin { target, dry_run } => {
-            let report = handle_install_plugin(target, dry_run);
+        Commands::InstallPlugin {
+            target,
+            dry_run,
+            in_process,
+        } => {
+            let report = install_for_host(target, dry_run, in_process);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
@@ -408,23 +910,20 @@ async fn main() {
         }
         Commands::Status => {
             let url = format!("http://{}:{}/health", cli.host, cli.port);
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .expect("http client");
-            match client.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let body = resp.text().await.unwrap_or_else(|_| "{}".into());
-                    println!("{body}");
+            if let Some(health) = fetch_health(&cli.host, cli.port).await {
+                let parity = health.binary_sha256 == bin_hash;
+                let mut out = health.raw;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("binary_parity".into(), serde_json::Value::Bool(parity));
+                    obj.insert("endpoint".into(), serde_json::Value::String(url));
                 }
-                Ok(resp) => {
-                    eprintln!("daemon returned HTTP {}", resp.status());
-                    std::process::exit(1);
-                }
-                Err(e) => {
-                    eprintln!("daemon not reachable at {url}: {e}");
-                    std::process::exit(1);
-                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                eprintln!("daemon not reachable at {url}");
+                std::process::exit(1);
             }
         }
         Commands::Serve => {
@@ -453,7 +952,9 @@ async fn main() {
                 .parse()
                 .expect("valid bind socket address");
             tracing::info!("shellmind-vision daemon listening on http://{addr}");
-            if let Err(e) = serve_http(addr, state).await {
+            let res = serve_http(addr, state).await;
+            let _ = fs::remove_file(paths.pid_file());
+            if let Err(e) = res {
                 tracing::error!("daemon server error: {e}");
                 std::process::exit(1);
             }
@@ -467,6 +968,12 @@ async fn main() {
                     std::process::exit(1);
                 }
             } else {
+                if let Err(e) =
+                    ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await
+                {
+                    eprintln!("failed ensuring singleton daemon: {e}");
+                    std::process::exit(1);
+                }
                 let auth = AuthConfig::load_or_create(&paths.auth_token_file())
                     .expect("load bearer token");
                 let endpoint = format!("http://{}:{}/mcp", cli.host, cli.port);
@@ -476,5 +983,61 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycled_pid_guard_rejects_self_and_zero() {
+        assert!(!verify_pid_is_shellmind(0));
+        assert!(!verify_pid_is_shellmind(std::process::id()));
+    }
+
+    #[test]
+    fn install_plugin_defaults_to_singleton_proxy_and_supports_in_process() {
+        let proxy_cfg = install_for_host(PluginHost::Claude, true, false);
+        assert_eq!(proxy_cfg["mcp_entry"]["args"], serde_json::json!(["stdio"]));
+
+        let inproc_cfg = install_for_host(PluginHost::Claude, true, true);
+        assert_eq!(
+            inproc_cfg["mcp_entry"]["args"],
+            serde_json::json!(["stdio", "--in-process"])
+        );
+    }
+
+    #[test]
+    fn cli_lang_subcommand_supports_list_active_add_and_shorthand() {
+        assert_eq!(parse_cli_lang_args(&["list".into()], false), (vec![], true));
+        assert_eq!(
+            parse_cli_lang_args(&["active".into()], false),
+            (vec![], true)
+        );
+        assert_eq!(
+            parse_cli_lang_args(&["add".into(), "ben".into()], false),
+            (vec!["ben".into()], false)
+        );
+        assert_eq!(
+            parse_cli_lang_args(&["ben".into(), "hin".into()], false),
+            (vec!["ben".into(), "hin".into()], false)
+        );
+    }
+
+    #[test]
+    fn find_latest_log_file_picks_matching_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "smv-logs-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ignored = dir.join("other.txt");
+        let log1 = dir.join("shellmind-vision.log.2026-12-06");
+        fs::write(&ignored, "ignore").unwrap();
+        fs::write(&log1, "hello log\n").unwrap();
+
+        assert_eq!(find_latest_log_file(&dir), Some(log1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

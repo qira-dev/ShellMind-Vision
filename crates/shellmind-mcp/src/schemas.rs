@@ -186,12 +186,33 @@ pub struct ScreenshotArgs {
     pub format: ImageFormat,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct EnsureLanguageArgs {
+    /// Single language code or `+`-separated combo (`"ben"`, `"ben+eng"`, `"jpn"`, `"list"`, `"all"`).
+    /// Compatible with legacy Gate 0 calls.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// List of ISO-639-2 language codes (e.g. `["ben"]` or `["hin", "eng"]`).
     #[serde(default)]
     pub languages: Vec<String>,
+    /// Only list installed and currently active OCR languages without downloading.
     #[serde(default)]
     pub list_only: bool,
+    /// Automatically activate provisioned secondary language(s) alongside English (`eng`) for
+    /// subsequent OCR calls (default: `true`, capped at <= 3 active languages).
+    #[serde(default = "default_true")]
+    pub set_active: bool,
+}
+
+impl Default for EnsureLanguageArgs {
+    fn default() -> Self {
+        Self {
+            language: None,
+            languages: Vec::new(),
+            list_only: false,
+            set_active: true,
+        }
+    }
 }
 
 // ============================================================================
@@ -392,7 +413,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "ensure_language".into(),
-            description: "List or download SHA-256-verified OCR language models with live cache invalidation.".into(),
+            description: "Gate 0 language manager: English (eng) is default; list, download (124+ languages), and auto-activate secondary OCR languages (e.g. 'ben', 'hin', 'jpn', 'all') with zero daemon restart.".into(),
             input_schema: schema_value::<EnsureLanguageArgs>(),
         },
         // Category D (9)

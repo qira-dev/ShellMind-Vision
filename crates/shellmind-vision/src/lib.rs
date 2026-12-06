@@ -13,10 +13,15 @@ pub use fusion::{
     flatten_a11y_to_elements, fuse_tri_layer, merge_ocr_elements, merge_visual_boxes,
 };
 pub use ocr::models::{
-    LanguageModelSpec, LanguageStatus, allowlisted_languages, ensure_languages,
-    list_installed_languages,
+    LanguageModelSpec, LanguageStatus, MAX_AUTO_ACTIVE_LANGUAGES, MIN_TRAINEDDATA_BYTES,
+    allowlisted_languages, compute_auto_language_combo, ensure_languages,
+    ensure_languages_with_state, install_onnx_ppocr_models, list_installed_languages,
+    onnx_engine_status, parse_language_tokens, resolve_effective_languages,
 };
-pub use ocr::{OcrOutcome, OcrRouter, TextMatch, find_text_in_blocks, normalize_lang_code};
+pub use ocr::{
+    OcrOutcome, OcrRouter, OnnxEngineStatus, OnnxPpOcrEngine, TextMatch, find_text_in_blocks,
+    normalize_lang_code,
+};
 pub use preprocess::{
     decode_image_bytes, encode_rgba, frame_to_rgba, load_image_file, preprocess_for_ocr,
     rec709_saturation_channel, unsharp_mask_3x3,

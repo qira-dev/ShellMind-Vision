@@ -56,11 +56,37 @@ pub fn build_router(state: Arc<HttpServerState>) -> Router {
         .with_state(state)
 }
 
-/// Binds to `addr` (typically `127.0.0.1:39200` or `127.0.0.1:0` in tests) and serves HTTP.
+/// Binds to `addr` (typically `127.0.0.1:39200` or `127.0.0.1:0` in tests) and serves HTTP
+/// with graceful shutdown on `SIGINT` / `SIGTERM`.
 pub async fn serve_http(addr: SocketAddr, state: Arc<HttpServerState>) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let router = build_router(state);
-    axum::serve(listener, router).await
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
 }
 
 fn check_origin_and_host(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), Response> {

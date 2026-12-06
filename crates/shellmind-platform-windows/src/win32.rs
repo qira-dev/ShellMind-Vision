@@ -3,13 +3,14 @@
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use shellmind_core::{
-    AppInfo, CaptureTransform, CapturedFrame, IdSpace, LogicalPoint, LogicalRect, MonitorInfo,
-    Result, VisionError, WindowInfo, sha256_hex,
+    AppInfo, CaptureTransform, CapturedFrame, HeldKey, HeldMouseButton, IdSpace, InputGuard,
+    InputReleaseCallback, LogicalPoint, LogicalRect, MonitorInfo, Result, VisionError, WindowInfo,
+    sha256_hex,
 };
 use shellmind_platform::{
     CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier, MouseButton,
@@ -19,7 +20,8 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
-    HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::Xps::{PW_RENDERFULLCONTENT, PrintWindow};
@@ -28,8 +30,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -66,35 +68,37 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         _lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
-        let mut info: MONITORINFOEXW = zeroed();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
-            let mut dpi_x = 96_u32;
-            let mut dpi_y = 96_u32;
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-            let scale = (f64::from(dpi_x) / 96.0).max(0.5);
-            let rc = info.monitorInfo.rcMonitor;
-            let pw = (rc.right - rc.left).max(1) as u32;
-            let ph = (rc.bottom - rc.top).max(1) as u32;
-            let name = utf16_slice_to_string(&info.szDevice);
-            let primary = (info.monitorInfo.dwFlags & 1) != 0;
-            list.push(MonitorInfo {
-                id: name.clone(),
-                name,
-                primary,
-                logical_bounds: LogicalRect::new(
-                    f64::from(rc.left),
-                    f64::from(rc.top),
-                    f64::from(pw),
-                    f64::from(ph),
-                ),
-                physical_width: pw,
-                physical_height: ph,
-                dpi_scale: scale,
-            });
+        unsafe {
+            let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+            let mut info: MONITORINFOEXW = zeroed();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
+                let mut dpi_x = 96_u32;
+                let mut dpi_y = 96_u32;
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                let scale = (f64::from(dpi_x) / 96.0).max(0.5);
+                let rc = info.monitorInfo.rcMonitor;
+                let pw = (rc.right - rc.left).max(1) as u32;
+                let ph = (rc.bottom - rc.top).max(1) as u32;
+                let name = utf16_slice_to_string(&info.szDevice);
+                let primary = (info.monitorInfo.dwFlags & 1) != 0;
+                list.push(MonitorInfo {
+                    id: name.clone(),
+                    name,
+                    primary,
+                    logical_bounds: LogicalRect::new(
+                        f64::from(rc.left),
+                        f64::from(rc.top),
+                        f64::from(pw),
+                        f64::from(ph),
+                    ),
+                    physical_width: pw,
+                    physical_height: ph,
+                    dpi_scale: scale,
+                });
+            }
+            BOOL(1)
         }
-        BOOL(1)
     }
 
     unsafe {
@@ -110,54 +114,65 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let mut windows: Vec<WindowInfo> = Vec::new();
 
     unsafe extern "system" fn enum_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let (list, fg_hwnd) = &mut *(lparam.0 as *mut (Vec<WindowInfo>, HWND));
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let mut buf = [0_u16; 512];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        let mut pid = 0_u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        unsafe {
+            let (list, fg_hwnd) = &mut *(lparam.0 as *mut (Vec<WindowInfo>, HWND));
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0_u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            let mut pid = 0_u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
 
-        let mut rect = RECT::default();
-        let dwm_ok = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            size_of::<RECT>() as u32,
-        )
-        .is_ok();
-        if !dwm_ok {
-            let _ = GetWindowRect(hwnd, &mut rect);
-        }
-        let w = (rect.right - rect.left).max(0);
-        let h = (rect.bottom - rect.top).max(0);
-        if w == 0 || h == 0 {
-            return BOOL(1);
-        }
+            let mut rect = RECT::default();
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !dwm_ok {
+                let _ = GetWindowRect(hwnd, &mut rect);
+            }
+            let w = (rect.right - rect.left).max(0);
+            let h = (rect.bottom - rect.top).max(0);
+            if w == 0 || h == 0 {
+                return BOOL(1);
+            }
 
-        let app_id = process_exe_name(pid).unwrap_or_else(|| format!("pid-{pid}"));
-        list.push(WindowInfo {
-            window_id: format_hwnd_id(hwnd.0 as isize),
-            id_space: IdSpace::NativeWm,
-            pid,
-            app_id,
-            title,
-            focused: hwnd == *fg_hwnd,
-            minimized: IsIconic(hwnd).as_bool(),
-            monitor_id: None,
-            bounds: LogicalRect::new(
-                f64::from(rect.left),
-                f64::from(rect.top),
-                f64::from(w),
-                f64::from(h),
-            ),
-        });
-        BOOL(1)
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let monitor_id = {
+                let mut minfo: MONITORINFOEXW = zeroed();
+                minfo.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                GetMonitorInfoW(hmon, &mut minfo.monitorInfo as *mut _ as *mut _)
+                    .as_bool()
+                    .then(|| utf16_slice_to_string(&minfo.szDevice))
+            };
+
+            let app_id = process_exe_name(pid).unwrap_or_else(|| format!("pid-{pid}"));
+            list.push(WindowInfo {
+                window_id: format_hwnd_id(hwnd.0 as isize),
+                id_space: IdSpace::NativeWm,
+                pid,
+                app_id,
+                title,
+                focused: hwnd == *fg_hwnd,
+                minimized: IsIconic(hwnd).as_bool(),
+                monitor_id,
+                bounds: LogicalRect::new(
+                    f64::from(rect.left),
+                    f64::from(rect.top),
+                    f64::from(w),
+                    f64::from(h),
+                ),
+            });
+            BOOL(1)
+        }
     }
 
     let mut ctx = (windows, fg);
@@ -301,13 +316,19 @@ fn capture_hwnd_ram(hwnd: HWND) -> Result<CapturedFrame> {
         ReleaseDC(None, hdc_screen);
 
         let sha256 = sha256_hex(&rgba);
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi_scale = if dpi > 0 {
+            (f64::from(dpi) / 96.0).max(0.5)
+        } else {
+            1.0
+        };
         let region = LogicalRect::new(
             f64::from(rect.left),
             f64::from(rect.top),
             f64::from(w),
             f64::from(h),
         );
-        let transform = CaptureTransform::from_region(region, w as u32, h as u32, 1.0)?;
+        let transform = CaptureTransform::from_region(region, w as u32, h as u32, dpi_scale)?;
         Ok(CapturedFrame {
             width: w as u32,
             height: h as u32,
@@ -372,33 +393,71 @@ unsafe fn extract_dib_rgba(
         ..Default::default()
     };
     let mut buf = vec![0_u8; (w as usize) * (h as usize) * 4];
-    let lines = GetDIBits(
-        hdc,
-        hbmp,
-        0,
-        h,
-        Some(buf.as_mut_ptr().cast()),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
     if lines == 0 {
         return Err(VisionError::Internal(
             "GetDIBits returned 0 scanlines".into(),
         ));
     }
     // Convert BGRA -> RGBA in place.
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
     }
     Ok(buf)
 }
 
+struct Win32ReleaseCallback;
+
+impl InputReleaseCallback for Win32ReleaseCallback {
+    fn release_mouse(&self, button: HeldMouseButton) {
+        let up_flag = match button {
+            HeldMouseButton::Left => MOUSEEVENTF_LEFTUP,
+            HeldMouseButton::Right => MOUSEEVENTF_RIGHTUP,
+            HeldMouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
+        };
+        let _ = send_inputs(&[mouse_input(0, 0, 0, up_flag)]);
+    }
+
+    fn release_key(&self, key: &HeldKey) {
+        if let Some(vk) = key_name_to_vk(&key.0) {
+            let _ = send_inputs(&[vk_input(VIRTUAL_KEY(vk), true)]);
+        }
+    }
+}
+
+fn modifier_to_vk_and_name(m: Modifier) -> (VIRTUAL_KEY, &'static str) {
+    match m {
+        Modifier::Mod | Modifier::Ctrl => (VK_CONTROL, "ctrl"),
+        Modifier::Shift => (VK_SHIFT, "shift"),
+        Modifier::Alt => (VK_MENU, "alt"),
+        Modifier::Super => (VK_LWIN, "super"),
+    }
+}
+
+fn to_held_mouse_button(button: MouseButton) -> HeldMouseButton {
+    match button {
+        MouseButton::Left => HeldMouseButton::Left,
+        MouseButton::Right => HeldMouseButton::Right,
+        MouseButton::Middle => HeldMouseButton::Middle,
+    }
+}
+
 pub fn click(
     point: LogicalPoint,
     button: MouseButton,
     kind: ClickKind,
-    _modifiers: &[Modifier],
+    modifiers: &[Modifier],
 ) -> Result<()> {
     point.validate()?;
     check_uipi_for_foreground()?;
@@ -415,17 +474,30 @@ pub fn click(
         ClickKind::Triple => 3,
     };
 
-    let mut inputs = vec![mouse_input(
+    let guard = InputGuard::new(Arc::new(Win32ReleaseCallback));
+    for &m in modifiers {
+        let (vk, name) = modifier_to_vk_and_name(m);
+        send_inputs(&[vk_input(vk, false)])?;
+        guard.track_key_down(name);
+    }
+
+    send_inputs(&[mouse_input(
         nx,
         ny,
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    )];
+    )])?;
+
+    let held_btn = to_held_mouse_button(button);
     for _ in 0..repeat {
-        inputs.push(mouse_input(0, 0, 0, down_flag));
-        inputs.push(mouse_input(0, 0, 0, up_flag));
+        send_inputs(&[mouse_input(0, 0, 0, down_flag)])?;
+        guard.track_mouse_down(held_btn);
+        send_inputs(&[mouse_input(0, 0, 0, up_flag)])?;
+        guard.track_mouse_up(held_btn);
     }
-    send_inputs(&inputs)
+
+    guard.release_all();
+    Ok(())
 }
 
 pub fn drag(
@@ -444,6 +516,9 @@ pub fn drag(
         MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
     let (sx, sy) = to_virtual_desktop_abs(from.x, from.y, vx, vy, vw, vh);
+    let guard = InputGuard::new(Arc::new(Win32ReleaseCallback));
+    let held_btn = to_held_mouse_button(button);
+
     send_inputs(&[
         mouse_input(
             sx,
@@ -453,6 +528,7 @@ pub fn drag(
         ),
         mouse_input(0, 0, 0, down_flag),
     ])?;
+    guard.track_mouse_down(held_btn);
 
     let steps = (duration_ms / 16).clamp(4, 60);
     let delay = Duration::from_millis((duration_ms / steps).max(4));
@@ -470,6 +546,8 @@ pub fn drag(
         std::thread::sleep(delay);
     }
     let _ = send_inputs(&[mouse_input(0, 0, 0, up_flag)]);
+    guard.track_mouse_up(held_btn);
+    guard.release_all();
     Ok(())
 }
 
@@ -536,27 +614,19 @@ pub fn press_key(chord: &KeyChord) -> Result<()> {
     check_uipi_for_foreground()?;
     let vk = key_name_to_vk(&chord.key)
         .ok_or_else(|| VisionError::InvalidInput(format!("unsupported key '{}'", chord.key)))?;
-    let mods: Vec<VIRTUAL_KEY> = chord
-        .modifiers
-        .iter()
-        .map(|m| match m {
-            Modifier::Mod | Modifier::Ctrl => VK_CONTROL,
-            Modifier::Shift => VK_SHIFT,
-            Modifier::Alt => VK_MENU,
-            Modifier::Super => VK_LWIN,
-        })
-        .collect();
 
-    let mut inputs = Vec::new();
-    for &m in &mods {
-        inputs.push(vk_input(m, false));
+    let guard = InputGuard::new(Arc::new(Win32ReleaseCallback));
+    for &m in &chord.modifiers {
+        let (mod_vk, name) = modifier_to_vk_and_name(m);
+        send_inputs(&[vk_input(mod_vk, false)])?;
+        guard.track_key_down(name);
     }
-    inputs.push(vk_input(VIRTUAL_KEY(vk), false));
-    inputs.push(vk_input(VIRTUAL_KEY(vk), true));
-    for &m in mods.iter().rev() {
-        inputs.push(vk_input(m, true));
-    }
-    send_inputs(&inputs)
+    send_inputs(&[vk_input(VIRTUAL_KEY(vk), false)])?;
+    guard.track_key_down(&chord.key);
+    send_inputs(&[vk_input(VIRTUAL_KEY(vk), true)])?;
+    guard.track_key_up(&chord.key);
+    guard.release_all();
+    Ok(())
 }
 
 /// Checks if the foreground window runs elevated while this daemon does not, returning explicit
@@ -621,14 +691,16 @@ fn is_pid_elevated(pid: u32) -> Option<bool> {
 unsafe fn query_token_elevation(token: windows::Win32::Foundation::HANDLE) -> Option<bool> {
     let mut elev = TOKEN_ELEVATION::default();
     let mut ret_len = 0_u32;
-    GetTokenInformation(
-        token,
-        TokenElevation,
-        Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
-        size_of::<TOKEN_ELEVATION>() as u32,
-        &mut ret_len,
-    )
-    .ok()?;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .ok()?;
+    }
     Some(elev.TokenIsElevated != 0)
 }
 

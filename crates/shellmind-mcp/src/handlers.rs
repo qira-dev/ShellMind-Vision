@@ -16,8 +16,9 @@ use shellmind_platform::{
     A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, KeyChord, MouseButton, PlatformBackend,
 };
 use shellmind_vision::{
-    OcrRouter, detect_visual_boxes, encode_rgba, ensure_languages, find_text_in_blocks,
+    OcrRouter, detect_visual_boxes, encode_rgba, ensure_languages_with_state, find_text_in_blocks,
     frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file, render_som_overlay_png,
+    resolve_effective_languages,
 };
 use uuid::Uuid;
 
@@ -308,9 +309,10 @@ impl McpRuntime {
         &self,
         window_id: Option<&str>,
         include_ocr: bool,
+        include_pixels: bool,
         languages: &[String],
         ocr_engine: OcrEngineKind,
-    ) -> Result<(UiSnapshot, CapturedFrame)> {
+    ) -> Result<(UiSnapshot, Option<CapturedFrame>)> {
         let target_window = match window_id {
             Some(id) => self
                 .backend
@@ -322,13 +324,18 @@ impl McpRuntime {
             None => self.backend.windows().focused_window().await?,
         };
 
-        let capture_target = target_window
-            .as_ref()
-            .map_or(CaptureTarget::FullDesktop, |w| CaptureTarget::Window {
-                window_id: w.window_id.clone(),
-            });
+        let need_frame = include_ocr || include_pixels;
+        let frame = if need_frame {
+            let capture_target = target_window
+                .as_ref()
+                .map_or(CaptureTarget::FullDesktop, |w| CaptureTarget::Window {
+                    window_id: w.window_id.clone(),
+                });
+            Some(self.backend.capture().capture(capture_target).await?)
+        } else {
+            None
+        };
 
-        let frame = self.backend.capture().capture(capture_target).await?;
         let mut walk = self
             .backend
             .a11y()
@@ -336,40 +343,72 @@ impl McpRuntime {
             .await?;
         self.policy.redact_a11y_node(&mut walk.root);
 
-        let mut ocr_blocks: Vec<OcrBlock> = Vec::new();
-        if include_ocr {
-            let langs = if languages.is_empty() {
-                vec!["eng".to_string()]
+        let transform = if let Some(ref f) = frame {
+            f.transform
+        } else if let Some(ref w) = target_window {
+            let pw = (w.bounds.width.round() as u32).max(1);
+            let ph = (w.bounds.height.round() as u32).max(1);
+            CaptureTransform::from_region(w.bounds, pw, ph, 1.0)
+                .unwrap_or_else(|_| CaptureTransform::identity(pw, ph))
+        } else {
+            let mons = self
+                .backend
+                .monitors()
+                .list_monitors()
+                .await
+                .unwrap_or_default();
+            if let Some(m) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
+                CaptureTransform::from_region(
+                    m.logical_bounds,
+                    m.physical_width.max(1),
+                    m.physical_height.max(1),
+                    m.dpi_scale,
+                )
+                .unwrap_or_else(|_| CaptureTransform::identity(1920, 1080))
             } else {
-                languages.to_vec()
-            };
+                CaptureTransform::identity(1920, 1080)
+            }
+        };
+
+        let mut ocr_blocks: Vec<OcrBlock> = Vec::new();
+        if include_ocr && let Some(ref f) = frame {
+            let langs = resolve_effective_languages(
+                &self.paths.models_dir(),
+                &self.paths.state_dir,
+                languages,
+            );
             let cache_key = CacheKey::new(
-                &frame.sha256,
+                &f.sha256,
                 &langs,
                 ocr_engine,
-                frame.transform.cache_fingerprint(),
+                f.transform.cache_fingerprint(),
             );
             if let Some(cached) = self.frame_cache.get(&cache_key) {
                 ocr_blocks = cached;
             } else {
                 let outcome = self
                     .ocr_router
-                    .recognize_frame(&frame, &langs, ocr_engine, self.backend.native_ocr())
+                    .recognize_frame(f, &langs, ocr_engine, self.backend.native_ocr())
                     .await?;
                 self.frame_cache.insert(cache_key, outcome.blocks.clone());
                 ocr_blocks = outcome.blocks;
             }
         }
 
-        let visual_boxes = frame_to_rgba(&frame)
-            .map(|rgba| detect_visual_boxes(&rgba, &frame.transform))
+        let visual_boxes = frame
+            .as_ref()
+            .and_then(|f| {
+                frame_to_rgba(f)
+                    .ok()
+                    .map(|rgba| detect_visual_boxes(&rgba, &f.transform))
+            })
             .unwrap_or_default();
 
         let elements = fuse_tri_layer(
             &walk.root,
             &ocr_blocks,
             &visual_boxes,
-            &frame.transform,
+            &transform,
             &self.policy,
         );
 
@@ -377,7 +416,7 @@ impl McpRuntime {
             snapshot_id: format!("snap-{}", Uuid::new_v4().simple()),
             captured_at: Utc::now(),
             window: target_window,
-            transform: frame.transform,
+            transform,
             elements,
             ocr_blocks,
             truncated: walk.truncated,
@@ -392,6 +431,7 @@ impl McpRuntime {
             .capture_snapshot(
                 args.window_id.as_deref(),
                 args.include_ocr,
+                args.include_som_image,
                 &args.languages,
                 args.ocr_engine,
             )
@@ -409,9 +449,11 @@ impl McpRuntime {
             .and_then(|prev_id| self.refs.get_snapshot(prev_id))
             .map(|prev| compute_ui_diff(&prev, &snapshot));
 
-        let som_image_png_base64 = if args.include_som_image {
-            let rgba = frame_to_rgba(&frame)?;
-            let png = render_som_overlay_png(&rgba, &snapshot.elements, &frame.transform)?;
+        let som_image_png_base64 = if args.include_som_image
+            && let Some(ref f) = frame
+        {
+            let rgba = frame_to_rgba(f)?;
+            let png = render_som_overlay_png(&rgba, &snapshot.elements, &f.transform)?;
             Some(base64::engine::general_purpose::STANDARD.encode(png))
         } else {
             None
@@ -432,7 +474,13 @@ impl McpRuntime {
 
     async fn handle_query_ui(&self, args: QueryUiArgs) -> Result<Value> {
         let (snapshot, _) = self
-            .capture_snapshot(args.window_id.as_deref(), false, &[], OcrEngineKind::Auto)
+            .capture_snapshot(
+                args.window_id.as_deref(),
+                false,
+                false,
+                &[],
+                OcrEngineKind::Auto,
+            )
             .await?;
 
         let name_pat = args.name_contains.as_deref().map(str::to_lowercase);
@@ -476,7 +524,13 @@ impl McpRuntime {
 
         loop {
             let (snap, _) = self
-                .capture_snapshot(args.window_id.as_deref(), false, &[], OcrEngineKind::Auto)
+                .capture_snapshot(
+                    args.window_id.as_deref(),
+                    false,
+                    false,
+                    &[],
+                    OcrEngineKind::Auto,
+                )
                 .await?;
             let matched = match args.condition.as_str() {
                 "element_appears" | "text_appears" => snap.elements.iter().any(|e| {
@@ -597,7 +651,7 @@ impl McpRuntime {
 
         let diff = if args.verify {
             let (post, _) = self
-                .capture_snapshot(None, false, &[], OcrEngineKind::Auto)
+                .capture_snapshot(None, false, false, &[], OcrEngineKind::Auto)
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
         } else {
@@ -649,7 +703,7 @@ impl McpRuntime {
 
         let diff = if args.verify {
             let (post, _) = self
-                .capture_snapshot(None, false, &[], OcrEngineKind::Auto)
+                .capture_snapshot(None, false, false, &[], OcrEngineKind::Auto)
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
         } else {
@@ -714,11 +768,11 @@ impl McpRuntime {
     async fn handle_screenshot_and_ocr(&self, args: ScreenshotAndOcrArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
         let frame = self.backend.capture().capture(target).await?;
-        let langs = if args.languages.is_empty() {
-            vec!["eng".to_string()]
-        } else {
-            args.languages
-        };
+        let langs = resolve_effective_languages(
+            &self.paths.models_dir(),
+            &self.paths.state_dir,
+            &args.languages,
+        );
 
         let cache_key = CacheKey::new(
             &frame.sha256,
@@ -766,11 +820,11 @@ impl McpRuntime {
             ));
         }
 
-        let langs = if args.languages.is_empty() {
-            vec!["eng".to_string()]
-        } else {
-            args.languages
-        };
+        let langs = resolve_effective_languages(
+            &self.paths.models_dir(),
+            &self.paths.state_dir,
+            &args.languages,
+        );
 
         let mut results = Vec::with_capacity(paths_to_scan.len());
         for raw_path in paths_to_scan {
@@ -850,11 +904,11 @@ impl McpRuntime {
             sha256: digest.clone(),
         };
 
-        let langs = if args.languages.is_empty() {
-            vec!["eng".to_string()]
-        } else {
-            args.languages
-        };
+        let langs = resolve_effective_languages(
+            &self.paths.models_dir(),
+            &self.paths.state_dir,
+            &args.languages,
+        );
 
         let cache_key = CacheKey::new(
             &digest,
@@ -890,9 +944,29 @@ impl McpRuntime {
     }
 
     async fn handle_ensure_language(&self, args: EnsureLanguageArgs) -> Result<Value> {
-        let status =
-            ensure_languages(&self.paths.models_dir(), &args.languages, args.list_only).await?;
-        if !status.downloaded.is_empty() {
+        let prev_active =
+            resolve_effective_languages(&self.paths.models_dir(), &self.paths.state_dir, &[]);
+        let mut combined = Vec::new();
+        let mut list_only = args.list_only;
+        if let Some(single) = args.language {
+            let trimmed = single.trim();
+            if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("status") {
+                list_only = true;
+            } else if !trimmed.is_empty() {
+                combined.push(trimmed.to_string());
+            }
+        }
+        combined.extend(args.languages);
+
+        let status = ensure_languages_with_state(
+            &self.paths.models_dir(),
+            &self.paths.state_dir,
+            &combined,
+            list_only,
+            args.set_active,
+        )
+        .await?;
+        if !status.downloaded.is_empty() || status.active != prev_active {
             self.frame_cache.invalidate_all();
             self.file_ocr_cache.invalidate_all();
         }

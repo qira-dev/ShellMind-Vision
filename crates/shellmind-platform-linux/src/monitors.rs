@@ -26,7 +26,15 @@ pub async fn list_monitors(session: &LinuxSession) -> Result<Vec<MonitorInfo>> {
         return Ok(monitors);
     }
 
-    // 3. X11 RandR (pure-Rust x11rb — works on X11 and XWayland)
+    // 3. Sway IPC (GET_OUTPUTS)
+    if let Some(sock) = &session.sway_socket
+        && let Ok(monitors) = list_monitors_sway(sock).await
+        && !monitors.is_empty()
+    {
+        return Ok(monitors);
+    }
+
+    // 4. X11 RandR (pure-Rust x11rb — works on X11 and XWayland)
     if let Some(display) = session.x11_display.clone() {
         let res = tokio::task::spawn_blocking(move || list_monitors_x11(&display))
             .await
@@ -183,6 +191,44 @@ async fn list_monitors_hyprland(socket_path: &std::path::Path) -> Result<Vec<Mon
             logical_bounds: LogicalRect::new(x, y, f64::from(pw) / scale, f64::from(ph) / scale),
             physical_width: pw,
             physical_height: ph,
+            dpi_scale: scale,
+        });
+    }
+    Ok(out)
+}
+
+async fn list_monitors_sway(socket_path: &std::path::Path) -> Result<Vec<MonitorInfo>> {
+    let raw = crate::wm::sway_ipc_request(socket_path, 3, "").await?; // IPC_GET_OUTPUTS = 3
+    let items: Vec<serde_json::Value> = serde_json::from_str(&raw)
+        .map_err(|e| VisionError::Internal(format!("Sway outputs JSON error: {e}")))?;
+
+    let mut out = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        if !item["active"].as_bool().unwrap_or(true) {
+            continue;
+        }
+        let name = item["name"].as_str().unwrap_or("sway-out").to_string();
+        let rect = &item["rect"];
+        let x = rect["x"].as_f64().unwrap_or(0.0);
+        let y = rect["y"].as_f64().unwrap_or(0.0);
+        let lw = rect["width"].as_f64().unwrap_or(1920.0).max(1.0);
+        let lh = rect["height"].as_f64().unwrap_or(1080.0).max(1.0);
+        let scale = item["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+        let pw = item["current_mode"]["width"]
+            .as_u64()
+            .map_or((lw * scale).round() as u32, |v| v as u32);
+        let ph = item["current_mode"]["height"]
+            .as_u64()
+            .map_or((lh * scale).round() as u32, |v| v as u32);
+        let primary = item["focused"].as_bool().unwrap_or(idx == 0);
+
+        out.push(MonitorInfo {
+            id: name.clone(),
+            name,
+            primary,
+            logical_bounds: LogicalRect::new(x, y, lw, lh),
+            physical_width: pw.max(1),
+            physical_height: ph.max(1),
             dpi_scale: scale,
         });
     }

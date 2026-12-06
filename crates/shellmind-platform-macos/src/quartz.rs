@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -22,8 +23,9 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use shellmind_core::{
-    AppInfo, CaptureTransform, CapturedFrame, IdSpace, LogicalPoint, LogicalRect, MonitorInfo,
-    Result, VisionError, WindowInfo, sha256_hex,
+    AppInfo, CaptureTransform, CapturedFrame, HeldKey, HeldMouseButton, IdSpace, InputGuard,
+    InputReleaseCallback, LogicalPoint, LogicalRect, MonitorInfo, Result, VisionError, WindowInfo,
+    sha256_hex,
 };
 use shellmind_platform::{
     CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier, MouseButton,
@@ -87,6 +89,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
+    let monitors = list_monitors().unwrap_or_default();
     let opts = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
     let Some(arr) = CGDisplay::window_list_info(opts, kCGNullWindowID) else {
         return Ok(Vec::new());
@@ -112,6 +115,16 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
         if bounds.area() <= 0.0 {
             continue;
         }
+        let center = bounds.center();
+        let monitor_id = monitors
+            .iter()
+            .find(|m| {
+                center.x >= m.logical_bounds.x
+                    && center.x < m.logical_bounds.x + m.logical_bounds.width
+                    && center.y >= m.logical_bounds.y
+                    && center.y < m.logical_bounds.y + m.logical_bounds.height
+            })
+            .map(|m| m.id.clone());
 
         out.push(WindowInfo {
             window_id: format_cg_window_id(wid),
@@ -121,7 +134,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
             title,
             focused: out.is_empty(),
             minimized: false,
-            monitor_id: None,
+            monitor_id,
             bounds,
         });
     }
@@ -230,7 +243,7 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
         if end > raw.len() {
             break;
         }
-        for px in raw[start..end].chunks_exact(4) {
+        for px in raw[start..end].as_chunks::<4>().0 {
             // CoreGraphics returns BGRA8 premultiplied -> RGBA8
             rgba.push(px[2]);
             rgba.push(px[1]);
@@ -240,7 +253,15 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
     }
 
     let sha256 = sha256_hex(&rgba);
-    let transform = CaptureTransform::from_region(logical_region, w, h, dpi_scale)?;
+    // Compute the exact Retina backing scale from the actual captured pixel buffer vs logical points.
+    let effective_dpi_scale = if logical_region.width > 0.0 && logical_region.height > 0.0 {
+        let sx = f64::from(w) / logical_region.width;
+        let sy = f64::from(h) / logical_region.height;
+        f64::midpoint(sx, sy).max(1.0)
+    } else {
+        dpi_scale
+    };
+    let transform = CaptureTransform::from_region(logical_region, w, h, effective_dpi_scale)?;
     Ok(CapturedFrame {
         width: w,
         height: h,
@@ -251,13 +272,65 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
     })
 }
 
+struct QuartzReleaseCallback;
+
+impl InputReleaseCallback for QuartzReleaseCallback {
+    fn release_mouse(&self, button: HeldMouseButton) {
+        let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            return;
+        };
+        let loc = CGEvent::new(src.clone())
+            .map(|e| e.location())
+            .unwrap_or_else(|()| CGPoint::new(0.0, 0.0));
+        let (up_ty, cg_btn) = match button {
+            HeldMouseButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+            HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
+            HeldMouseButton::Middle => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+        };
+        if let Ok(up) = CGEvent::new_mouse_event(src, up_ty, loc, cg_btn) {
+            up.post(CGEventTapLocation::HID);
+        }
+    }
+
+    fn release_key(&self, key: &HeldKey) {
+        let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            return;
+        };
+        if let Some(kc) = key_name_to_cg_keycode(&key.0)
+            && let Ok(up) = CGEvent::new_keyboard_event(src, kc, false)
+        {
+            up.post(CGEventTapLocation::HID);
+        }
+    }
+}
+
+fn modifier_to_key_and_flag(m: Modifier) -> (&'static str, u16, CGEventFlags) {
+    match m {
+        Modifier::Mod | Modifier::Super => ("command", 55, CGEventFlags::CGEventFlagCommand),
+        Modifier::Ctrl => ("ctrl", 59, CGEventFlags::CGEventFlagControl),
+        Modifier::Shift => ("shift", 56, CGEventFlags::CGEventFlagShift),
+        Modifier::Alt => ("alt", 58, CGEventFlags::CGEventFlagAlternate),
+    }
+}
+
+fn to_held_mouse_button(button: MouseButton) -> HeldMouseButton {
+    match button {
+        MouseButton::Left => HeldMouseButton::Left,
+        MouseButton::Right => HeldMouseButton::Right,
+        MouseButton::Middle => HeldMouseButton::Middle,
+    }
+}
+
 pub fn click(
     point: LogicalPoint,
     button: MouseButton,
     kind: ClickKind,
-    _modifiers: &[Modifier],
+    modifiers: &[Modifier],
 ) -> Result<()> {
     point.validate()?;
+    if !modifiers.is_empty() {
+        ensure_not_secure_input()?;
+    }
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
     let pt = CGPoint::new(point.x, point.y);
@@ -284,17 +357,40 @@ pub fn click(
         ClickKind::Triple => 3_i64,
     };
 
+    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    for &m in modifiers {
+        let (key_name, kc, flag) = modifier_to_key_and_flag(m);
+        flags |= flag;
+        let mod_down = CGEvent::new_keyboard_event(src.clone(), kc, true)
+            .map_err(|()| VisionError::Internal("CGEvent modifier down failed".into()))?;
+        mod_down.set_flags(flags);
+        mod_down.post(CGEventTapLocation::HID);
+        guard.track_key_down(key_name);
+    }
+
+    let held_btn = to_held_mouse_button(button);
     for n in 1..=clicks {
         let down = CGEvent::new_mouse_event(src.clone(), down_ty, pt, cg_btn)
             .map_err(|()| VisionError::Internal("CGEvent mouse down failed".into()))?;
         down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, n);
+        if !modifiers.is_empty() {
+            down.set_flags(flags);
+        }
         down.post(CGEventTapLocation::HID);
+        guard.track_mouse_down(held_btn);
 
         let up = CGEvent::new_mouse_event(src.clone(), up_ty, pt, cg_btn)
             .map_err(|()| VisionError::Internal("CGEvent mouse up failed".into()))?;
         up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, n);
+        if !modifiers.is_empty() {
+            up.set_flags(flags);
+        }
         up.post(CGEventTapLocation::HID);
+        guard.track_mouse_up(held_btn);
     }
+
+    guard.release_all();
     Ok(())
 }
 
@@ -329,9 +425,12 @@ pub fn drag(
         ),
     };
 
+    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
+    let held_btn = to_held_mouse_button(button);
     let down = CGEvent::new_mouse_event(src.clone(), down_ty, CGPoint::new(from.x, from.y), cg_btn)
         .map_err(|()| VisionError::Internal("CGEvent drag down failed".into()))?;
     down.post(CGEventTapLocation::HID);
+    guard.track_mouse_down(held_btn);
 
     let steps = (duration_ms / 16).clamp(4, 60);
     let delay = Duration::from_millis((duration_ms / steps).max(4));
@@ -348,7 +447,9 @@ pub fn drag(
 
     if let Ok(up) = CGEvent::new_mouse_event(src, up_ty, CGPoint::new(to.x, to.y), cg_btn) {
         up.post(CGEventTapLocation::HID);
+        guard.track_mouse_up(held_btn);
     }
+    guard.release_all();
     Ok(())
 }
 
@@ -398,7 +499,7 @@ pub fn type_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends a normalized key chord (`Mod+` automatically maps to `Cmd+` on macOS).
+/// Sends a normalized key chord (`Mod+` automatically maps to `Cmd+` on macOS) with RAII [`InputGuard`].
 pub fn press_key(chord: &KeyChord) -> Result<()> {
     ensure_not_secure_input()?;
     let keycode = key_name_to_cg_keycode(&chord.key)
@@ -406,25 +507,31 @@ pub fn press_key(chord: &KeyChord) -> Result<()> {
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
 
+    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
     let mut flags = CGEventFlags::CGEventFlagNull;
-    for m in &chord.modifiers {
-        match m {
-            Modifier::Mod | Modifier::Super => flags |= CGEventFlags::CGEventFlagCommand,
-            Modifier::Ctrl => flags |= CGEventFlags::CGEventFlagControl,
-            Modifier::Shift => flags |= CGEventFlags::CGEventFlagShift,
-            Modifier::Alt => flags |= CGEventFlags::CGEventFlagAlternate,
-        }
+    for &m in &chord.modifiers {
+        let (mod_name, mod_kc, flag) = modifier_to_key_and_flag(m);
+        flags |= flag;
+        let mod_down = CGEvent::new_keyboard_event(src.clone(), mod_kc, true)
+            .map_err(|()| VisionError::Internal("CGEvent modifier down failed".into()))?;
+        mod_down.set_flags(flags);
+        mod_down.post(CGEventTapLocation::HID);
+        guard.track_key_down(mod_name);
     }
 
     let down = CGEvent::new_keyboard_event(src.clone(), keycode, true)
         .map_err(|()| VisionError::Internal("CGEvent key down failed".into()))?;
     down.set_flags(flags);
     down.post(CGEventTapLocation::HID);
+    guard.track_key_down(&chord.key);
 
     let up = CGEvent::new_keyboard_event(src, keycode, false)
         .map_err(|()| VisionError::Internal("CGEvent key up failed".into()))?;
     up.set_flags(flags);
     up.post(CGEventTapLocation::HID);
+    guard.track_key_up(&chord.key);
+
+    guard.release_all();
     Ok(())
 }
 

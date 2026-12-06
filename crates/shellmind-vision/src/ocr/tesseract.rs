@@ -56,7 +56,7 @@ impl TesseractFallback {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if models_dir.is_dir() && has_traineddata(models_dir) {
+        if models_dir.is_dir() && has_all_traineddata(models_dir, languages) {
             cmd.env("TESSDATA_PREFIX", models_dir);
         }
 
@@ -86,15 +86,14 @@ impl TesseractFallback {
     }
 }
 
-fn has_traineddata(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut it| {
-        it.any(|entry| {
-            entry
-                .ok()
-                .and_then(|e| e.path().extension().map(|ext| ext == "traineddata"))
-                .unwrap_or(false)
+fn has_all_traineddata(dir: &Path, languages: &[String]) -> bool {
+    !languages.is_empty()
+        && languages.iter().all(|lang| {
+            let p = dir.join(format!("{lang}.traineddata"));
+            p.metadata().is_ok_and(|m| {
+                m.is_file() && m.len() >= crate::ocr::models::MIN_TRAINEDDATA_BYTES as u64
+            })
         })
-    })
 }
 
 /// Parses Tesseract TSV output into grouped line `OcrBlock`s with word-level boxes and `text_raw`.
@@ -215,5 +214,42 @@ mod tests {
         assert_eq!(blocks[0].text, "Save Changes");
         assert_eq!(blocks[0].words.len(), 2);
         assert_eq!(blocks[0].image_bbox, PhysicalRect::new(20, 40, 150, 20));
+    }
+
+    #[test]
+    fn tessdata_prefix_guard_rejects_partial_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "smv-tess-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ben.traineddata"),
+            vec![1_u8; crate::ocr::models::MIN_TRAINEDDATA_BYTES + 64],
+        )
+        .unwrap();
+
+        // Only `ben` exists, `eng` is missing -> must NOT set TESSDATA_PREFIX for ["ben", "eng"].
+        assert!(!has_all_traineddata(
+            &dir,
+            &["ben".to_string(), "eng".to_string()]
+        ));
+        assert!(has_all_traineddata(&dir, &["ben".to_string()]));
+
+        // Once companion `eng.traineddata` exists -> safe to use `dir` as TESSDATA_PREFIX.
+        std::fs::write(
+            dir.join("eng.traineddata"),
+            vec![1_u8; crate::ocr::models::MIN_TRAINEDDATA_BYTES + 64],
+        )
+        .unwrap();
+        assert!(has_all_traineddata(
+            &dir,
+            &["ben".to_string(), "eng".to_string()]
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
