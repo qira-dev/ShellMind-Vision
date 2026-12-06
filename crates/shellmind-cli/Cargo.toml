@@ -1,0 +1,38 @@
+[package]
+name = "shellmind-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single-binary CLI and singleton daemon manager for ShellMind Vision"
+
+[[bin]]
+name = "shellmind-vision"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+fs2.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+shellmind-core.workspace = true
+shellmind-mcp.workspace = true
+shellmind-platform.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+shellmind-platform-linux.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+shellmind-platform-windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+shellmind-platform-macos.workspace = true

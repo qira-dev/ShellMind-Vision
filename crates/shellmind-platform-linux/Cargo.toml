@@ -1,0 +1,19 @@
+[package]
+name = "shellmind-platform-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust Linux native backend (Wayland/Portal/X11 capture, AT-SPI2 D-Bus, libei/XTest input, multi-compositor WM)"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+shellmind-core.workspace = true
+shellmind-platform.workspace = true
+tokio.workspace = true
+tracing.workspace = true

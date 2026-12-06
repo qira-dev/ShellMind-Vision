@@ -1,0 +1,19 @@
+[package]
+name = "shellmind-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust Windows native backend (WGC/DXGI capture, COM UIA, SendInput Unicode, WinRT OCR)"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+shellmind-core.workspace = true
+shellmind-platform.workspace = true
+tokio.workspace = true
+tracing.workspace = true

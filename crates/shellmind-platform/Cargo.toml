@@ -1,0 +1,23 @@
+[package]
+name = "shellmind-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "OS-agnostic async PlatformBackend trait contract and deterministic MockPlatformBackend"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+schemars.workspace = true
+serde.workspace = true
+shellmind-core.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

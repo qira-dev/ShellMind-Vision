@@ -1,0 +1,98 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/shellmind-core",
+    "crates/shellmind-platform",
+    "crates/shellmind-platform-linux",
+    "crates/shellmind-platform-windows",
+    "crates/shellmind-platform-macos",
+    "crates/shellmind-vision",
+    "crates/shellmind-mcp",
+    "crates/shellmind-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["ShellMind Contributors"]
+repository = "https://github.com/qira-dev/ShellMind-Vision"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+doc_markdown = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+shellmind-core = { path = "crates/shellmind-core" }
+shellmind-platform = { path = "crates/shellmind-platform" }
+shellmind-platform-linux = { path = "crates/shellmind-platform-linux" }
+shellmind-platform-windows = { path = "crates/shellmind-platform-windows" }
+shellmind-platform-macos = { path = "crates/shellmind-platform-macos" }
+shellmind-vision = { path = "crates/shellmind-vision" }
+shellmind-mcp = { path = "crates/shellmind-mcp" }
+
+# Async & Runtime
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "net", "signal", "process", "fs"] }
+async-trait = "0.1"
+futures-core = "0.3"
+tokio-stream = "0.1"
+
+# HTTP / MCP Server
+axum = "0.8"
+tower = "0.5"
+hyper = "1.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# Serialization & Schemas
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+schemars = { version = "0.8", features = ["chrono"] }
+toml = "0.8"
+
+# Imaging, SVG & Hashing
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+roxmltree = "0.20"
+kurbo = "0.11"
+sha2 = "0.10"
+base64 = "0.22"
+
+# Security, Utilities, CLI & Logging
+thiserror = "2.0"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+subtle = "2.6"
+rand = "0.9"
+directories = "6.0"
+fs2 = "0.4"
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-appender = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+bytes = "1.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
