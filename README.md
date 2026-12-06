@@ -127,24 +127,37 @@ sequenceDiagram
     MCP-->>AGENT: { ok: true, mode, diff: { changed, added, removed, modified } }
 ```
 
-### Mathematical Formulations: HiDPI Coordinate Algebra, Spatial IoU Fusion & Exact Bézier Extrema
+### Mathematical Formulations: HiDPI Coordinate Algebra, Spatial IoU Fusion & Exact Bezier Extrema
 
-1. **Multi-Monitor HiDPI Bijective Affine Transform (`shellmind-core::coords`):**
-   Every captured frame carries a `CaptureTransform` binding its window/monitor logical origin $\mathbf{o}_{\text{win}} = (x_0, y_0) \in \mathbb{R}^2$ (supporting negative secondary-monitor coordinates) and fractional monitor scale $s_m \in \mathbb{R}_{>0}$ (e.g. $1.0, 1.25, 1.5, 2.0$):
+#### 1. Multi-Monitor HiDPI Bijective Affine Transform (`shellmind-core::coords`)
 
-   $$\mathbf{p}_{\text{logical}} = \mathbf{o}_{\text{win}} + \frac{\mathbf{p}_{\text{phys}}}{s_m}, \qquad \mathbf{p}_{\text{phys}} = \operatorname{round}\!\bigl((\mathbf{p}_{\text{logical}} - \mathbf{o}_{\text{win}}) \cdot s_m\bigr)$$
+Every captured frame carries a `CaptureTransform` binding its window/monitor logical origin $`\mathbf{o}_{\text{win}} = (x_0, y_0) \in \mathbb{R}^2`$ (supporting negative secondary-monitor coordinates) and fractional monitor scale $`s_m \in \mathbb{R}_{>0}`$ (e.g., $`1.0, 1.25, 1.5, 2.0`$):
 
-   - **macOS Apple Vision Bottom-Left Normalization Inversion (`shellmind-platform-macos`):** Converts Vision's bottom-left normalized box $(x_n, y_n, w_n, h_n) \in [0, 1]^4$ on a $W \times H$ Retina frame into top-left physical pixels:
-     $$x_{\text{px}} = x_n \cdot W, \qquad y_{\text{px}} = (1 - y_n - h_n) \cdot H$$
-   - **Windows Virtual Desktop Normalization (`shellmind-platform-windows`):** Maps arbitrary multi-monitor virtual desktop coordinates $(x, y)$ with origin $(V_x, V_y)$ and extent $(V_w, V_h)$ into `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` range $[0, 65535]$:
-     $$X_{\text{abs}} = \left\lfloor \frac{(x - V_x) \cdot 65535}{\max(V_w - 1, 1)} \right\rfloor, \qquad Y_{\text{abs}} = \left\lfloor \frac{(y - V_y) \cdot 65535}{\max(V_h - 1, 1)} \right\rfloor$$
+```math
+\mathbf{p}_{\text{logical}} = \mathbf{o}_{\text{win}} + \frac{\mathbf{p}_{\text{phys}}}{s_m}, \qquad \mathbf{p}_{\text{phys}} = \text{round}\left((\mathbf{p}_{\text{logical}} - \mathbf{o}_{\text{win}}) \cdot s_m\right)
+```
 
-2. **Tri-Layer Spatial IoU Fusion & Analytical Cubic Bézier Extrema (`shellmind-vision`):**
-   Candidate boxes from Accessibility, OCR, and visual contours are deduplicated by Intersection-over-Union under a strict semantic precedence lattice:
+- **macOS Apple Vision Bottom-Left Normalization Inversion (`shellmind-platform-macos`):** Converts Vision's bottom-left normalized box $`(x_n, y_n, w_n, h_n) \in [0, 1]^4`$ on a $`W \times H`$ Retina frame into top-left physical pixels:
 
-   $$\operatorname{IoU}(A, B) = \frac{|A \cap B|}{|A \cup B|}, \qquad \text{Precedence: } \text{Native A11y} \succ \text{OCR Span} \succ \text{Visual Contour}$$
+```math
+x_{\text{px}} = x_n \cdot W, \qquad y_{\text{px}} = (1 - y_n - h_n) \cdot H
+```
 
-   For vector graphics (`inspect_svg`), `kurbo` evaluates the exact analytical extrema of affine-transformed cubic/quadratic Bézier and elliptical arc paths by solving $\frac{d\mathbf{B}(t)}{dt} = \mathbf{0}$ for $t \in (0, 1)$ directly—eliminating polygon-approximation drift.
+- **Windows Virtual Desktop Normalization (`shellmind-platform-windows`):** Maps arbitrary multi-monitor virtual desktop coordinates $`(x, y)`$ with origin $`(V_x, V_y)`$ and extent $`(V_w, V_h)`$ into `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` range $`[0, 65535]`$:
+
+```math
+X_{\text{abs}} = \left\lfloor \frac{(x - V_x) \cdot 65535}{\max(V_w - 1, 1)} \right\rfloor, \qquad Y_{\text{abs}} = \left\lfloor \frac{(y - V_y) \cdot 65535}{\max(V_h - 1, 1)} \right\rfloor
+```
+
+#### 2. Tri-Layer Spatial IoU Fusion & Analytical Cubic Bezier Extrema (`shellmind-vision`)
+
+Candidate boxes from Accessibility, OCR, and visual contours are deduplicated by Intersection-over-Union under a strict semantic precedence lattice:
+
+```math
+\text{IoU}(A, B) = \frac{|A \cap B|}{|A \cup B|}, \qquad \text{Precedence: } \text{Native A11y} \succ \text{OCR Span} \succ \text{Visual Contour}
+```
+
+For vector graphics (`inspect_svg`), `kurbo` evaluates the exact analytical extrema of affine-transformed cubic/quadratic Bezier and elliptical arc paths by solving $`\frac{d\mathbf{B}(t)}{dt} = \mathbf{0}`$ for $`t \in (0, 1)`$ directly—eliminating polygon-approximation drift.
 
 ### Grounding Tiers, Action Modes & Fail-Closed Error Semantics
 
