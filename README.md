@@ -43,18 +43,120 @@ Desktop AI agents routinely fail on real operating systems in two predictable wa
 
 ## System Architecture
 
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-  <img alt="ShellMind Vision Architecture" src="assets/architecture-light.svg" width="920">
-</picture>
-</div>
+```mermaid
+flowchart TD
+    subgraph Surfaces["Access Surfaces (shellmind-vision — 13 Subcommands & Universal Plugin)"]
+        C1["CLI & Singleton Daemon Manager\nup · down · restart · status · logs · doctor · bench · completions"]
+        C2["Universal 6-Host AI Plugin & Skills\nAntigravity · Claude Code · Cursor · Windsurf · Zed · Codex"]
+        C3["Hardened MCP 2025-11-25 Server\nConcurrent stdio proxy / --in-process · HTTP /mcp · SSE /sse"]
+    end
 
-### Core Architectural Invariants
-- **Singleton Daemon + Version-Skew Auto-Restart:** `shellmind-vision stdio` automatically boots and shares one detached localhost daemon (`127.0.0.1:39200`) across all concurrent IDE sessions, checks binary SHA-256 parity on connect, and gracefully recycles stale processes with PID-reuse protection.
-- **Deterministic `@eN` Grounding & Structural Diffs:** Every observed element receives a short `@eN` handle bound to a SHA-256 fingerprint (`role + name + native_handle`). Mutating actions verify the fingerprint before acting and return structured `added` / `removed` / `modified` UI diffs (`verify: true`).
-- **Pure-Rust Structural SVG Engine (`roxmltree` + `kurbo`):** Parses SVG XML directly to compute mathematically exact cubic/quadratic/arc Bezier bounding boxes, `<defs>`/`<symbol>`/`<use>` trees (cycle-safe), `<tspan dx/dy>`, and `viewBox` coordinate mapping without rasterizing.
+    subgraph Core["ShellMind Vision Core Engine (8 Pure-Rust Crates · Zero Disk Writes · ~8.9 MiB)"]
+        A1["Coordinate Algebra & Safety Core (shellmind-core)\nHiDPI Affine Transform · @eN RefRegistry · UI Diff · InputGuard · SafetyPolicy"]
+        A2["Tri-Layer Vision & SVG Engine (shellmind-vision)\nroxmltree + kurbo Bezier · Pure-Rust Contour · SoM [eN] PNG · IoU Fusion"]
+        A3["3-Tier Script-Aware OCR & Gate-0 (shellmind-vision::ocr)\nTier 1 OS Native · Tier 2 ONNX PP-OCR (ort) · Tier 3 124-Lang tessdata_fast"]
+        A4["Typed MCP Runtime & Auth Gates (shellmind-mcp)\n32 schemars Tools · 5 Resources · Origin/Host/Bearer · Password Mask"]
+        DB[("RAM LRU Frame Cache + OS State\nSHA-256 Image Cache · active_languages.json · 0600 Tokens")]
+    end
+
+    subgraph Backends["Equal 3-OS Native Platform Backends (8 Async Traits + MockPlatformBackend)"]
+        P1["Linux Native (shellmind-platform-linux)\nWayland Portals · X11 RAM/XTest · zbus AT-SPI2 · Mutter/Sway/Hyprland"]
+        P2["Windows Native (shellmind-platform-windows)\nPrintWindow/BitBlt RAM · Batched COM UIA · SendInput · WinRT OCR · UIPI"]
+        P3["macOS Native (shellmind-platform-macos)\nQuartz Retina RAM · AXUIElement · CGEvent · Apple Vision OCR · TCC"]
+    end
+
+    C1 & C2 & C3 --> A4
+    A4 --> A1
+    A1 --> DB
+    A4 -->|"Zero-Capture A11y Fast Path"| P1 & P2 & P3
+    A4 -->|"RAM RGBA8 / File / SVG"| A2
+    A2 --> A3
+    A3 --> DB
+    P1 & P2 & P3 -->|"Native A11y Tree / RAM Frame"| A2
+    A1 -->|"Silent @eN Action / InputGuard"| P1 & P2 & P3
+```
+
+### Deep-Dive Pipeline: Zero-Capture A11y, 3-Tier Script-Aware OCR & Structural SVG Fusion
+
+Inside the core engine, every observation request first passes a zero-capture gate (skipping screen capture completely when `include_ocr: false && include_som_image: false`) and a script-coverage gate (`keys_cover_languages()`) before fanning out across three parallel deterministic grounding engines and merging through spatial IoU deduplication:
+
+```mermaid
+flowchart LR
+    SRC["Live OS Session / Files\nNative A11y Tree · RAM RGBA8\nPNG/JPEG/WebP · SVG XML"] --> GATE["Zero-Capture & Script Gate\nSkip Pixels if include_ocr=false\nGate-0 Active Languages (<= 3)"]
+
+    GATE --> E_A11Y["1. Native Accessibility Tree\nAT-SPI2 / COM UIA / AXUIElement\nChromium/Electron Trigger · Mask"]
+    GATE --> E_OCR["2. 3-Tier Script-Aware OCR\nTier 1: Apple Vision / WinRT\nTier 2: ONNX DBNet+CTC · Tier 3: 124-Lang"]
+    GATE --> E_GEOM["3. Structural SVG & Contours\nroxmltree + kurbo Exact Bezier\nPure-Rust Edge Contours · SoM [eN]"]
+
+    E_A11Y & E_OCR & E_GEOM --> FUSE["Spatial IoU Deduplicator\nPriority: A11y > OCR > Contour\nSHA-256 @eN RefRegistry"]
+    FUSE --> OUT["Compact Grounded Snapshot\n84.4% YAML Compaction · UI Diff\nBijective Logical & Physical Coords"]
+```
+
+### Runtime Execution Protocol: Silent `@eN` Verification, RAII `InputGuard` & Diff Loop
+
+When an AI agent invokes `act` or `fill` on a grounded handle `@eN`, `shellmind-mcp` never performs a blind coordinate click—it validates the live element's SHA-256 fingerprint, attempts silent background Accessibility invocation first, guards any physical fallback with OS boundary checks and RAII `InputGuard`, and optionally verifies the resulting state change via `get_ui_diff`:
+
+```mermaid
+sequenceDiagram
+    participant AGENT as AI Agent Host (MCP Client)
+    participant MCP as shellmind-mcp (RefRegistry & SafetyPolicy)
+    participant OS as OS Native Backend (A11y / InputGuard)
+    participant APP as Target Desktop Application
+
+    AGENT->>MCP: observe_ui(include_ocr=false)
+    MCP->>OS: Zero-capture native A11y tree walk (AT-SPI2 / UIA / AX)
+    OS-->>MCP: Live nodes + logical bounds + native handles
+    MCP->>MCP: Mask password fields, assign @eN + SHA-256 fingerprints
+    MCP-->>AGENT: Compact YAML snapshot_id + @eN handles
+
+    AGENT->>MCP: act(ref="@e4", background=true, verify=true) / fill(ref="@e2", text)
+    MCP->>OS: Resolve native handle & verify live fingerprint (role + name + handle)
+    alt Fingerprint mismatch (UI mutated)
+        MCP-->>AGENT: Fail-closed STALE_ELEMENT_REF (zero blind click)
+    else Silent Background Accessibility Path (default)
+        OS->>APP: InvokePattern / ValuePattern / AXPress / AT-SPI2 Action (zero cursor move)
+        APP-->>OS: Action acknowledged
+    else Physical Grounded Fallback (background=false or non-A11y canvas)
+        OS->>OS: Verify OS guards (UIPI / TCC / SecureInput / ScreenLock)
+        OS->>OS: Acquire RAII InputGuard (LIFO Drop releases held keys & mouse buttons)
+        OS->>APP: HiDPI-transformed SendInput / CGEvent / Wayland Portal / XTest
+        OS->>OS: InputGuard::release_all()
+    end
+
+    MCP->>OS: Post-action snapshot -> compute structural UI diff
+    MCP-->>AGENT: { ok: true, mode, diff: { changed, added, removed, modified } }
+```
+
+### Mathematical Formulations: HiDPI Coordinate Algebra, Spatial IoU Fusion & Exact Bézier Extrema
+
+1. **Multi-Monitor HiDPI Bijective Affine Transform (`shellmind-core::coords`):**
+   Every captured frame carries a `CaptureTransform` binding its window/monitor logical origin $\mathbf{o}_{\text{win}} = (x_0, y_0) \in \mathbb{R}^2$ (supporting negative secondary-monitor coordinates) and fractional monitor scale $s_m \in \mathbb{R}_{>0}$ (e.g. $1.0, 1.25, 1.5, 2.0$):
+
+   $$\mathbf{p}_{\text{logical}} = \mathbf{o}_{\text{win}} + \frac{\mathbf{p}_{\text{phys}}}{s_m}, \qquad \mathbf{p}_{\text{phys}} = \operatorname{round}\!\bigl((\mathbf{p}_{\text{logical}} - \mathbf{o}_{\text{win}}) \cdot s_m\bigr)$$
+
+   - **macOS Apple Vision Bottom-Left Normalization Inversion (`shellmind-platform-macos`):** Converts Vision's bottom-left normalized box $(x_n, y_n, w_n, h_n) \in [0, 1]^4$ on a $W \times H$ Retina frame into top-left physical pixels:
+     $$x_{\text{px}} = x_n \cdot W, \qquad y_{\text{px}} = (1 - y_n - h_n) \cdot H$$
+   - **Windows Virtual Desktop Normalization (`shellmind-platform-windows`):** Maps arbitrary multi-monitor virtual desktop coordinates $(x, y)$ with origin $(V_x, V_y)$ and extent $(V_w, V_h)$ into `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` range $[0, 65535]$:
+     $$X_{\text{abs}} = \left\lfloor \frac{(x - V_x) \cdot 65535}{\max(V_w - 1, 1)} \right\rfloor, \qquad Y_{\text{abs}} = \left\lfloor \frac{(y - V_y) \cdot 65535}{\max(V_h - 1, 1)} \right\rfloor$$
+
+2. **Tri-Layer Spatial IoU Fusion & Analytical Cubic Bézier Extrema (`shellmind-vision`):**
+   Candidate boxes from Accessibility, OCR, and visual contours are deduplicated by Intersection-over-Union under a strict semantic precedence lattice:
+
+   $$\operatorname{IoU}(A, B) = \frac{|A \cap B|}{|A \cup B|}, \qquad \text{Precedence: } \text{Native A11y} \succ \text{OCR Span} \succ \text{Visual Contour}$$
+
+   For vector graphics (`inspect_svg`), `kurbo` evaluates the exact analytical extrema of affine-transformed cubic/quadratic Bézier and elliptical arc paths by solving $\frac{d\mathbf{B}(t)}{dt} = \mathbf{0}$ for $t \in (0, 1)$ directly—eliminating polygon-approximation drift.
+
+### Grounding Tiers, Action Modes & Fail-Closed Error Semantics
+
+ShellMind Vision keeps **element provenance**, **execution mode**, and **OS boundary failures** strictly typed and machine-verifiable so agents never silently proceed on stale or blocked state:
+
+| Field / Mode | Value | Crate Origin | Exact Guarantee & Evidence |
+| :--- | :--- | :--- | :--- |
+| **Action Mode**<br>(`act` / `fill`) | **`background_a11y`** | `shellmind-platform-*` | Action executed silently via native OS Accessibility handle (`AT-SPI2` / `COM UIA` / `AXUIElement`) after live SHA-256 fingerprint match—zero physical cursor or focus hijack. |
+| **Action Mode** | **`physical_grounded`** | `shellmind-core` + `platform-*` | Action dispatched via HiDPI-transformed OS input (`Wayland Portal`/`XTest`/`SendInput`/`CGEvent`) inside RAII `InputGuard` after OS boundary probes succeed. |
+| **Observation Source**<br>(`observe_ui`) | **`a11y` / `ocr` / `contour`** | `shellmind-vision` | Every fused `UiElement` carries its exact provenance, logical + physical bounding boxes, `@eN` ref, and password-masked value (`••••••••`). |
+| **Vector Geometry**<br>(`inspect_svg`) | **`svg_structural`** | `shellmind-vision::svg` | Exact XML DOM + `<defs>`/`<symbol>`/`<use>` resolution (cycle-safe) + `kurbo` analytical Bezier extrema in `viewBox` user coordinates. |
+| **Fail-Closed Errors**<br>(`error_code`) | **`STALE_ELEMENT_REF`**, **`ELEVATION_REQUIRED_UIPI`**, **`SECURE_INPUT_ACTIVE`**, **`SCREEN_LOCKED`**, **`PERMISSION_DENIED_*`** | `shellmind-core::error` | Explicit, structured `SCREAMING_SNAKE_CASE` error payloads with `recoverable` flag—never silent no-op drops or swallowed clicks. |
 
 ---
 
@@ -205,26 +307,86 @@ See [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.
 
 ## Workspace Architecture
 
+ShellMind Vision is organized as an 8-crate Pure-Rust Cargo workspace (zero runtime Node.js, Python, PowerShell, or AppleScript dependencies; all OS integrations compile natively via Cargo):
+
 ```text
-.claude-plugin/                # plugin.json, marketplace.json, icon.png
-assets/                        # Dark/light SVG wordmarks, logos, favicons, architecture diagrams
-docs/                          # BLUEPRINT.md, PLANNING.md, ROADMAP.md, mcp.md, security-model.md, ocr-languages.md, benchmarks.md
-Formula/                       # Official Homebrew formula (shellmind-vision.rb)
-rules/ & skills/               # Always-on AGENTS.md + shellmind-vision, vision-control, vision-inspect skills
-scripts/                       # Automated CI benchmark & MCP latency gate (run_benchmarks.sh)
-crates/
-├── shellmind-core/            # HiDPI coordinate algebra, @eN RefRegistry, UI diff, SafetyPolicy, InputGuard, caches
-├── shellmind-platform/        # 8 async OS-agnostic traits + deterministic MockPlatformBackend
-├── shellmind-platform-linux/  # Pure-Rust Linux backend (Wayland Portals + X11 + AT-SPI2 + Sway/Hyprland/GNOME)
-├── shellmind-platform-windows/# Pure-Rust Windows backend (Win32 + batched COM UIA + WinRT OCR + UIPI guard)
-├── shellmind-platform-macos/  # Pure-Rust macOS backend (Quartz + AXUIElement + Apple Vision OCR + TCC/SecureInput)
-├── shellmind-vision/          # SVG (roxmltree+kurbo), preprocessing, contour, SoM, 3-tier hybrid OCR, Gate-0 models, fusion
-├── shellmind-mcp/             # MCP 2025-11-25 JSON-RPC server (concurrent stdio + axum Streamable HTTP/SSE)
-└── shellmind-cli/             # Single binary (`shellmind-vision`), daemon manager, 6-host plugin installer, completions
+ShellMind-Vision/
+├── Cargo.toml                         # Workspace root (Rust 2024 Edition, clippy::pedantic, unsafe_code = "warn")
+├── Cargo.lock                         # Locked dependency graph enforced across all 3-OS CI & release builds
+├── deny.toml                          # cargo-deny v2 supply-chain license, wildcard & crates.io-only policy
+├── .gitattributes                     # Deterministic LF line endings across Linux, macOS & Windows checkouts
+├── install.sh / install.ps1           # Rate-limit-free redirect + SHA256SUMS.txt one-command installers
+├── Formula/
+│   └── shellmind-vision.rb            # Official Homebrew formula (macOS ARM64/Intel & Linux ARM64/x64 + completions)
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                     # SHA-pinned 3-OS CI (fmt, Clippy, tests, PS1 AST, offline MCP & completions gate)
+│   │   ├── benchmarks.yml             # Zero-maintenance binary-footprint, vision microbench & MCP latency gate
+│   │   └── release.yml                # 4-way tag-parity check, 6-target release matrix & SLSA provenance attestation
+│   ├── ISSUE_TEMPLATE/                # Structured Bug, OS/OCR Compatibility & Feature Request forms
+│   └── pull_request_template.md       # Cross-OS invariant & verification PR checklist
+├── scripts/
+│   └── run_benchmarks.sh              # Reproducible binary-size, Rust microbench, SVG dogfood & MCP latency runner
+├── .claude-plugin/
+│   ├── plugin.json                    # Claude Code / agent plugin manifest (`skills: ["./skills/"]`)
+│   ├── marketplace.json               # GitHub Marketplace index (`qira-dev/ShellMind-Vision`)
+│   └── icon.png                       # 256x256 supersampled plugin icon
+├── .mcp.json                          # Standalone & plugin stdio MCP configuration (`shellmind-vision stdio`)
+├── RULE.md / SKILL.md                 # Root agent rules & master skill overview
+├── rules/AGENTS.md                    # Always-on deterministic grounding, Gate-0 language & SafetyPolicy rules
+├── skills/
+│   ├── shellmind-vision/SKILL.md      # Primary ShellMind Vision skill (embedded into binary via include_str!)
+│   ├── vision-control/SKILL.md        # Silent @eN background A11y control & diff-verification workflow
+│   └── vision-inspect/SKILL.md        # Deterministic screenshot, 124-language OCR & SVG inspection workflow
+├── plugins/
+│   ├── antigravity/                   # Native Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, rules, skills)
+│   ├── claude-plugin/                 # Synced Claude Code plugin bundle
+│   └── manifests/                     # Portable `mcp.json` & OpenAI Codex `codex.mcp.toml` templates
+├── assets/                            # Adaptive dark/light SVG wordmarks, geometric logos & favicons
+├── docs/
+│   ├── BLUEPRINT.md                   # End-to-end Pure-Rust system architecture & OS backend specification
+│   ├── PLANNING.md                    # Crate selection & milestone engineering plan
+│   ├── ROADMAP.md                     # Phased 3-OS implementation & parity roadmap
+│   ├── mcp.md                         # Complete 32-tool & 5-resource MCP 2025-11-25 reference
+│   ├── security-model.md              # Localhost HTTP/SSE gates, SafetyPolicy, InputGuard & OS boundary model
+│   ├── ocr-languages.md               # 3-tier script-aware OCR routing & Gate-0 124-language catalog guide
+│   └── benchmarks.md                  # Reproducible SLOs, live host measurements & CI telemetry artifacts
+└── crates/
+    ├── shellmind-core/                # HiDPI coordinate algebra (`coords`), `@eN` `RefRegistry`, structural UI diff,
+    │                                  # `SafetyPolicy` password masking, RAII `InputGuard`, LRU caches & OS paths
+    ├── shellmind-platform/            # 8 async OS-agnostic platform traits + deterministic `MockPlatformBackend`
+    ├── shellmind-platform-linux/      # Wayland XDG Portals (`capture`, `portal_input` 0600 restore_token), X11 RAM/XTest,
+    │                                  # Pure-Rust `zbus` AT-SPI2 (`a11y`), Mutter/Sway/Hyprland/EWMH (`wm`), `.desktop` launcher
+    ├── shellmind-platform-windows/    # Per-Monitor DPI v2, `PrintWindow(PW_RENDERFULLCONTENT)`/`BitBlt` (`win32`),
+    │                                  # batched COM UIA + `WM_GETOBJECT` (`uia`), `SendInput` + UIPI guard, WinRT OCR (`ocr`)
+    ├── shellmind-platform-macos/      # Quartz Retina RAM capture & `CGEvent` (`quartz`), `AXUIElement` + Electron trigger (`ax`),
+    │                                  # Pure-Rust Apple Vision OCR (`vision_ocr`), TCC & `IsSecureEventInputEnabled` guards
+    ├── shellmind-vision/              # Structural SVG (`svg`: `roxmltree` + `kurbo`), RAM image codec (`preprocess`),
+    │                                  # UI contour detector (`contour`), Set-of-Mark `[eN]` (`som`), tri-layer fusion,
+    │                                  # 3-tier script-aware OCR router (`ocr/mod`, `onnx_ppocr`, `tesseract`, 124-lang `models`)
+    ├── shellmind-mcp/                 # MCP 2025-11-25 server (`schemas`, `handlers`, concurrent `stdio`, `http`/SSE, `auth`)
+    │   └── tests/
+    │       ├── security_and_protocol.rs   # End-to-end HTTP security gates (401/403/413/415) & MCP protocol tests
+    │       └── readme_tool_sync.rs        # CI drift gate verifying all 32 tools & 5 resources stay synced with docs
+    └── shellmind-cli/                 # Single binary (`shellmind-vision`): detached singleton daemon (`up`/`down`/`restart`),
+                                       # rolling `logs`, `doctor`, `engine`, `lang`, `bench`, `completions` & `plugin_installer`
 ```
 
-## Contributing & License
+## Contributing & Architecture Invariants
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+External contributions—new OS compositor integrations, accessibility patterns, OCR language tuning, and IDE plugin targets—are welcome! Every PR is automatically verified for zero Clippy warnings, 3-OS compilation parity, benchmark SLO compliance, and zero tool-catalog documentation drift:
+
+1. **Read the Engineering Invariants:** Follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) (Zero External Runtimes, Zero-Disk-Write RAM pipeline, RAII `InputGuard`, script-aware OCR guards, `SafetyPolicy` redaction, and `readme_tool_sync.rs` parity).
+2. **Run the Local Verification & Benchmark Gate:**
+   ```bash
+   cargo fmt --all -- --check
+   RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings
+   cargo test --workspace --locked
+   bash scripts/run_benchmarks.sh
+   ```
+
+---
+
+## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

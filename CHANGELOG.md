@@ -8,7 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [1.0.1] - 2026-12-06
 
 ### Added
-- **Unified ShellMind Visual Identity (`assets/`):** Added dark/light adaptive `wordmark-dark.svg`, `wordmark-light.svg`, `logo*.svg`, `favicon.*`, `.claude-plugin/icon.png`, and adaptive `architecture-dark.svg` / `architecture-light.svg` system diagrams.
+- **Unified ShellMind Visual Identity (`assets/`):** Added dark/light adaptive `wordmark-dark.svg`, `wordmark-light.svg`, `logo*.svg`, `favicon.*`, and `.claude-plugin/icon.png`.
+- **Deep Engineering System Architecture (`README.md`):** Added multi-subgraph Mermaid system architecture, tri-layer grounding pipeline, silent-action & `InputGuard` sequence diagram, LaTeX HiDPI/IoU/Bézier mathematical formulations, grounding-tier semantics table, and automated `readme_tool_sync.rs` CI drift gate.
 - **Dedicated `docs/` Architecture:** Reorganized architecture docs into `docs/BLUEPRINT.md`, `docs/PLANNING.md`, and `docs/ROADMAP.md`, and added deep-dive references `docs/mcp.md`, `docs/security-model.md`, `docs/ocr-languages.md`, and `docs/benchmarks.md`.
 - **Open-Source Governance & Supply-Chain Policy:** Added `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `deny.toml`, `.gitattributes`, structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/*`), and PR template.
 - **Native Shell Auto-Completions:** Added `shellmind-vision completions <bash|zsh|fish|powershell>` via `clap_complete`.

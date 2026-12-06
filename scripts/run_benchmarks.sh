@@ -34,7 +34,7 @@ requests = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "ci-bench", "version": "1.0"}}},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
-    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "inspect_svg", "arguments": {"file_path": f"{root}/assets/architecture-dark.svg", "include_shapes": True}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "inspect_svg", "arguments": {"file_path": f"{root}/assets/wordmark-dark.svg", "include_shapes": True}}},
 ]
 payload = "\n".join(json.dumps(r) for r in requests) + "\n"
 
@@ -70,7 +70,7 @@ assert svg_res.get("ok") is True, f"inspect_svg failed: {svg_res}"
 svg_payload = svg_res.get("svg", {})
 svg_texts = len(svg_payload.get("texts", []))
 svg_shapes = len(svg_payload.get("shapes", []))
-assert svg_texts >= 20 and svg_shapes >= 15, f"unexpected svg dogfood counts: texts={svg_texts}, shapes={svg_shapes}"
+assert svg_texts >= 2 and svg_shapes >= 5, f"unexpected svg dogfood counts: texts={svg_texts}, shapes={svg_shapes}"
 
 print(json.dumps({
     "mcp_batch_4rpc_ms": round(elapsed_ms, 2),
@@ -112,7 +112,7 @@ md = f"""# ShellMind Vision — Benchmark Scorecard
 - **Runner Platform:** `{metrics['platform']}`
 - **Release Binary Size:** **`{bin_mib:.2f} MiB`** (`{bin_bytes:,}` bytes — SLO `<= 20.0 MiB`: **PASS**)
 - **MCP Protocol Gate (`stdio --in-process`):** **`{mcp['tool_count']}` tools**, **`{mcp['resource_count']}` resources**, 4-RPC cold batch in **`{mcp['mcp_batch_4rpc_ms']} ms`**
-- **SVG Dogfood (`assets/architecture-dark.svg`):** `{mcp['svg_dogfood_text_nodes']}` text nodes, `{mcp['svg_dogfood_shapes']}` geometric shapes
+- **SVG Dogfood (`assets/wordmark-dark.svg`):** `{mcp['svg_dogfood_text_nodes']}` text nodes, `{mcp['svg_dogfood_shapes']}` geometric shapes
 
 ## Rust Vision Core Micro-Benchmarks
 
