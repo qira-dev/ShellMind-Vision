@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 fs2.workspace = true
 reqwest.workspace = true
@@ -23,6 +24,8 @@ serde_json.workspace = true
 shellmind-core.workspace = true
 shellmind-mcp.workspace = true
 shellmind-platform.workspace = true
+shellmind-vision.workspace = true
+image.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
