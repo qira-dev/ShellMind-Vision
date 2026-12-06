@@ -6,14 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure-Rust macOS native backend (ScreenCaptureKit, AXUIElement, CGEvent, Apple Vision OCR)"
+description = "Pure-Rust macOS native backend (CGDisplay/CGWindow RAM capture, AXUIElement + Electron activation, CGEvent Unicode, TCC/SecureInput guards)"
 
 [lints]
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
 shellmind-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accessibility-sys.workspace = true
+arboard.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+core-foundation.workspace = true
+core-graphics.workspace = true
 shellmind-platform.workspace = true
 tokio.workspace = true
 tracing.workspace = true

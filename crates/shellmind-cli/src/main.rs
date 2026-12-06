@@ -96,12 +96,18 @@ fn build_backend(use_mock: bool) -> Arc<dyn PlatformBackend> {
         Arc::new(shellmind_platform_linux::LinuxPlatformBackend::new())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        #[cfg(target_os = "windows")]
-        let _ = shellmind_platform_windows::is_supported_target();
-        #[cfg(target_os = "macos")]
-        let _ = shellmind_platform_macos::is_supported_target();
+        Arc::new(shellmind_platform_windows::WindowsPlatformBackend::new())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(shellmind_platform_macos::MacosPlatformBackend::new())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
         Arc::new(MockPlatformBackend::new())
     }
 }

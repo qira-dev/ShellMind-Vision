@@ -96,6 +96,30 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 x11rb = { version = "0.13", features = ["randr", "xtest", "shm"] }
 arboard = "3.4"
 
+# Windows Native Backend (Official Microsoft Rust Win32 + WinRT bindings)
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_Xps",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Globalization",
+] }
+
+# macOS Native Backend (CoreGraphics + CoreFoundation + AXUIElement)
+core-graphics = "0.24"
+core-foundation = "0.10"
+accessibility-sys = "0.1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
