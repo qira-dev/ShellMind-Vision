@@ -351,8 +351,7 @@ fn validate_capture_dims(w: i32, h: i32) -> Result<(u32, u32)> {
     let bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
     if bytes > MAX_GDI_CAPTURE_BYTES {
         return Err(VisionError::PayloadTooLarge(format!(
-            "capture {w}x{h} ({bytes} bytes) exceeds {} byte GDI safety cap",
-            MAX_GDI_CAPTURE_BYTES
+            "capture {w}x{h} ({bytes} bytes) exceeds {MAX_GDI_CAPTURE_BYTES} byte GDI safety cap"
         )));
     }
     Ok((w as u32, h as u32))
