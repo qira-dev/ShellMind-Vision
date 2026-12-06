@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use shellmind_core::{CapturedFrame, OcrBlock, OcrWord, PhysicalRect, Result, VisionError};
 use shellmind_platform::NativeOcrEngine;
 use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::core::HSTRING;
@@ -82,12 +82,11 @@ fn recognize_blocking(frame: &CapturedFrame, lang_code: &str) -> Result<Vec<OcrB
         .DetachBuffer()
         .map_err(|e| VisionError::OcrEngineFailed(format!("WinRT DetachBuffer failed: {e}")))?;
 
-    let bitmap = SoftwareBitmap::CreateCopyFromBufferWithAlpha(
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Rgba8,
         frame.width as i32,
         frame.height as i32,
-        BitmapAlphaMode::Premultiplied,
     )
     .map_err(|e| VisionError::OcrEngineFailed(format!("WinRT SoftwareBitmap failed: {e}")))?;
 

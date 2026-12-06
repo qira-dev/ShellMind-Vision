@@ -15,7 +15,7 @@ use shellmind_core::{
 use shellmind_platform::{
     CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier, MouseButton,
 };
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-use windows::Win32::Storage::Xps::{PW_RENDERFULLCONTENT, PrintWindow};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -51,6 +51,9 @@ use windows::core::PWSTR;
 use crate::mapping::{format_hwnd_id, key_name_to_vk, parse_hwnd_id, to_virtual_desktop_abs};
 
 static DPI_INIT: Once = Once::new();
+
+/// WinUser.h `PW_RENDERFULLCONTENT` (`0x00000002`) captures DWM-composited / occluded windows.
+const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x0000_0002);
 
 pub fn ensure_per_monitor_dpi_v2() {
     DPI_INIT.call_once(|| unsafe {
@@ -242,7 +245,7 @@ pub fn close_window(window_id: &str) -> Result<()> {
     let hwnd = require_hwnd(window_id)?;
     check_uipi_for_hwnd(hwnd)?;
     unsafe {
-        PostMessageW(hwnd, WM_CLOSE, Default::default(), Default::default())
+        PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))
             .map_err(|e| VisionError::Internal(format!("PostMessageW(WM_CLOSE) failed: {e}")))?;
     }
     Ok(())

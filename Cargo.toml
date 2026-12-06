@@ -111,6 +111,8 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_UI_Accessibility",
+    "Foundation",
+    "Foundation_Collections",
     "Media_Ocr",
     "Graphics_Imaging",
     "Storage_Streams",

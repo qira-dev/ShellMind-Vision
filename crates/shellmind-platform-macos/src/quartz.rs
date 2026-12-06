@@ -1,13 +1,12 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
@@ -19,7 +18,6 @@ use core_graphics::display::{
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
-    ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use shellmind_core::{
@@ -38,9 +36,23 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> bool;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> *mut c_void;
+    fn CGEventPost(tap: u32, event: *mut c_void);
 }
 
 pub fn has_screen_recording_permission() -> bool {
@@ -91,7 +103,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let monitors = list_monitors().unwrap_or_default();
     let opts = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
-    let Some(arr) = CGDisplay::window_list_info(opts, kCGNullWindowID) else {
+    let Some(arr) = CGDisplay::window_list_info(opts, Some(kCGNullWindowID)) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
@@ -458,7 +470,7 @@ pub fn scroll(point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
     let mv = CGEvent::new_mouse_event(
-        src.clone(),
+        src,
         CGEventType::MouseMoved,
         CGPoint::new(point.x, point.y),
         CGMouseButton::Left,
@@ -466,16 +478,19 @@ pub fn scroll(point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
     .map_err(|()| VisionError::Internal("CGEvent move failed".into()))?;
     mv.post(CGEventTapLocation::HID);
 
-    let ev = CGEvent::new_scroll_event(
-        src,
-        ScrollEventUnit::PIXEL,
-        2,
-        (-delta_y * 10.0).round() as i32,
-        (-delta_x * 10.0).round() as i32,
-        0,
-    )
-    .map_err(|()| VisionError::Internal("CGEvent scroll failed".into()))?;
-    ev.post(CGEventTapLocation::HID);
+    // kCGScrollEventUnitPixel = 0, kCGHIDEventTap = 0
+    let dy = (-delta_y * 10.0).round() as i32;
+    let dx = (-delta_x * 10.0).round() as i32;
+    let ev = unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 2, dy, dx, 0) };
+    if ev.is_null() {
+        return Err(VisionError::Internal(
+            "CGEvent scroll creation failed".into(),
+        ));
+    }
+    unsafe {
+        CGEventPost(0, ev);
+        CFRelease(ev.cast_const());
+    }
     Ok(())
 }
 
@@ -655,13 +670,13 @@ fn dict_f64(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<f64> {
 }
 
 fn dict_bounds(dict: &CFDictionary<CFString, CFType>) -> Option<LogicalRect> {
-    let k = CFString::new("kCGWindowBounds");
-    let val = dict.find(&k)?;
+    let bounds_key = CFString::new("kCGWindowBounds");
+    let val = dict.find(&bounds_key)?;
     let bdict: CFDictionary<CFString, CFType> =
         unsafe { CFDictionary::wrap_under_get_rule(val.as_CFTypeRef().cast()) };
-    let x = dict_f64(&bdict, "X")?;
-    let y = dict_f64(&bdict, "Y")?;
-    let w = dict_f64(&bdict, "Width")?;
-    let h = dict_f64(&bdict, "Height")?;
-    Some(LogicalRect::new(x, y, w, h))
+    let origin_x = dict_f64(&bdict, "X")?;
+    let origin_y = dict_f64(&bdict, "Y")?;
+    let width = dict_f64(&bdict, "Width")?;
+    let height = dict_f64(&bdict, "Height")?;
+    Some(LogicalRect::new(origin_x, origin_y, width, height))
 }
