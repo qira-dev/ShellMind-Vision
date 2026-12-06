@@ -7,7 +7,7 @@ use shellmind_core::{
     Result, VisionError,
 };
 use shellmind_platform::{A11yAction, A11yWalkOptions, A11yWalkResult};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -176,11 +176,8 @@ pub fn invoke_uia_node(
             .CurrentName()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let ctrl_type = current.CurrentControlType().map(|c| c.0).unwrap_or(0);
-        let is_pw = current
-            .CurrentIsPassword()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
+        let ctrl_type = current.CurrentControlType().map_or(0, |c| c.0);
+        let is_pw = current.CurrentIsPassword().is_ok_and(BOOL::as_bool);
         let live_role = map_uia_control_type(ctrl_type, is_pw);
         RefRegistry::verify_fingerprint(fingerprint, &live_name, live_role)?;
 
@@ -270,16 +267,13 @@ unsafe fn walk_element(
         state.node_count += 1;
 
         let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
-        let ctrl_type = el.CachedControlType().map(|c| c.0).unwrap_or(0);
-        let is_pw = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+        let ctrl_type = el.CachedControlType().map_or(0, |c| c.0);
+        let is_pw = el.CachedIsPassword().is_ok_and(BOOL::as_bool);
         let role = map_uia_control_type(ctrl_type, is_pw);
         let pid = el.CachedProcessId().unwrap_or(0).max(0) as u32;
-        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
-        let focused = el
-            .CachedHasKeyboardFocus()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
-        let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        let enabled = el.CachedIsEnabled().map_or(true, BOOL::as_bool);
+        let focused = el.CachedHasKeyboardFocus().is_ok_and(BOOL::as_bool);
+        let offscreen = el.CachedIsOffscreen().is_ok_and(BOOL::as_bool);
 
         let bounds = el.CachedBoundingRectangle().ok().and_then(|r| {
             let w = r.right - r.left;

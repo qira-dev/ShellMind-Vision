@@ -70,12 +70,12 @@ impl AppleVisionOcrEngine {
                     matched.push(exact.clone());
                 }
             }
-            if !matched.is_empty() {
+            if matched.is_empty() {
+                req.setAutomaticallyDetectsLanguage(true);
+            } else {
                 let ns_langs: Vec<_> = matched.iter().map(|s| NSString::from_str(s)).collect();
                 let lang_arr = NSArray::from_retained_slice(&ns_langs);
                 req.setRecognitionLanguages(&lang_arr);
-            } else {
-                req.setAutomaticallyDetectsLanguage(true);
             }
         } else {
             req.setAutomaticallyDetectsLanguage(true);

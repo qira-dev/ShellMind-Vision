@@ -34,11 +34,11 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
@@ -62,9 +62,6 @@ pub fn ensure_per_monitor_dpi_v2() {
 }
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
-    ensure_per_monitor_dpi_v2();
-    let mut monitors: Vec<MonitorInfo> = Vec::new();
-
     unsafe extern "system" fn enum_proc(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -75,10 +72,10 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
             let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
             let mut info: MONITORINFOEXW = zeroed();
             info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
+            if GetMonitorInfoW(hmon, (&raw mut info.monitorInfo).cast()).as_bool() {
                 let mut dpi_x = 96_u32;
                 let mut dpi_y = 96_u32;
-                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y);
                 let scale = (f64::from(dpi_x) / 96.0).max(0.5);
                 let rc = info.monitorInfo.rcMonitor;
                 let pw = (rc.right - rc.left).max(1) as u32;
@@ -104,18 +101,16 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         }
     }
 
+    ensure_per_monitor_dpi_v2();
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
     unsafe {
-        let ptr = (&mut monitors as *mut Vec<MonitorInfo>) as isize;
+        let ptr = (&raw mut monitors) as isize;
         let _ = EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr));
     }
     Ok(monitors)
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
-    ensure_per_monitor_dpi_v2();
-    let fg = unsafe { GetForegroundWindow() };
-    let mut windows: Vec<WindowInfo> = Vec::new();
-
     unsafe extern "system" fn enum_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let (list, fg_hwnd) = &mut *(lparam.0 as *mut (Vec<WindowInfo>, HWND));
@@ -129,18 +124,18 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
             }
             let title = String::from_utf16_lossy(&buf[..len as usize]);
             let mut pid = 0_u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
 
             let mut rect = RECT::default();
             let dwm_ok = DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&mut rect as *mut RECT).cast(),
+                (&raw mut rect).cast(),
                 size_of::<RECT>() as u32,
             )
             .is_ok();
             if !dwm_ok {
-                let _ = GetWindowRect(hwnd, &mut rect);
+                let _ = GetWindowRect(hwnd, &raw mut rect);
             }
             let w = (rect.right - rect.left).max(0);
             let h = (rect.bottom - rect.top).max(0);
@@ -152,7 +147,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
             let monitor_id = {
                 let mut minfo: MONITORINFOEXW = zeroed();
                 minfo.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-                GetMonitorInfoW(hmon, &mut minfo.monitorInfo as *mut _ as *mut _)
+                GetMonitorInfoW(hmon, (&raw mut minfo.monitorInfo).cast())
                     .as_bool()
                     .then(|| utf16_slice_to_string(&minfo.szDevice))
             };
@@ -178,13 +173,15 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
         }
     }
 
+    ensure_per_monitor_dpi_v2();
+    let fg = unsafe { GetForegroundWindow() };
+    let windows: Vec<WindowInfo> = Vec::new();
     let mut ctx = (windows, fg);
     unsafe {
-        let ptr = (&mut ctx as *mut (Vec<WindowInfo>, HWND)) as isize;
+        let ptr = (&raw mut ctx) as isize;
         let _ = EnumWindows(Some(enum_win_proc), LPARAM(ptr));
     }
-    windows = ctx.0;
-    Ok(windows)
+    Ok(ctx.0)
 }
 
 pub fn activate_window(window_id: &str) -> Result<()> {
@@ -288,12 +285,12 @@ fn capture_hwnd_ram(hwnd: HWND) -> Result<CapturedFrame> {
         if DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
+            (&raw mut rect).cast(),
             size_of::<RECT>() as u32,
         )
         .is_err()
         {
-            GetWindowRect(hwnd, &mut rect)
+            GetWindowRect(hwnd, &raw mut rect)
                 .map_err(|e| VisionError::WindowNotFound(format!("GetWindowRect failed: {e}")))?;
         }
         let w = (rect.right - rect.left).max(1);
@@ -403,7 +400,7 @@ unsafe fn extract_dib_rgba(
             0,
             h,
             Some(buf.as_mut_ptr().cast()),
-            &mut bmi,
+            &raw mut bmi,
             DIB_RGB_COLORS,
         )
     };
@@ -645,7 +642,7 @@ fn check_uipi_for_foreground() -> Result<()> {
 fn check_uipi_for_hwnd(hwnd: HWND) -> Result<()> {
     let mut target_pid = 0_u32;
     unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        GetWindowThreadProcessId(hwnd, Some(&raw mut target_pid));
     }
     if target_pid == 0 {
         return Ok(());
@@ -667,7 +664,7 @@ fn check_uipi_for_hwnd(hwnd: HWND) -> Result<()> {
 fn is_current_process_elevated() -> Option<bool> {
     unsafe {
         let mut token = windows::Win32::Foundation::HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token).ok()?;
         let res = query_token_elevation(token);
         let _ = CloseHandle(token);
         res
@@ -678,7 +675,7 @@ fn is_pid_elevated(pid: u32) -> Option<bool> {
     unsafe {
         let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut token = windows::Win32::Foundation::HANDLE::default();
-        let ok = OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_ok();
+        let ok = OpenProcessToken(proc, TOKEN_QUERY, &raw mut token).is_ok();
         let res = if ok {
             let r = query_token_elevation(token);
             let _ = CloseHandle(token);
@@ -698,9 +695,9 @@ unsafe fn query_token_elevation(token: windows::Win32::Foundation::HANDLE) -> Op
         GetTokenInformation(
             token,
             TokenElevation,
-            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            Some((&raw mut elev).cast()),
             size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
+            &raw mut ret_len,
         )
         .ok()?;
     }
@@ -864,7 +861,7 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                 dwFlags: if key_up {
                     KEYEVENTF_KEYUP
                 } else {
-                    Default::default()
+                    KEYBD_EVENT_FLAGS::default()
                 },
                 time: 0,
                 dwExtraInfo: 0,
@@ -889,9 +886,13 @@ fn process_exe_name(pid: u32) -> Option<String> {
         let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0_u16; 260];
         let mut len = buf.len() as u32;
-        let ok =
-            QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-                .is_ok();
+        let ok = QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+        .is_ok();
         let _ = CloseHandle(proc);
         if !ok {
             return None;

@@ -544,7 +544,7 @@ unsafe fn copy_string_attr(el: AXUIElementRef, attr_name: &str) -> Option<String
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return None;
         }
@@ -557,7 +557,7 @@ unsafe fn copy_bool_attr(el: AXUIElementRef, attr_name: &str) -> Option<bool> {
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return None;
         }
@@ -588,7 +588,7 @@ unsafe fn copy_point_attr(el: AXUIElementRef, attr_name: &str) -> Option<CGPoint
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return None;
         }
@@ -603,7 +603,7 @@ unsafe fn copy_size_attr(el: AXUIElementRef, attr_name: &str) -> Option<CGSize> 
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return None;
         }
@@ -618,7 +618,7 @@ unsafe fn copy_element_attr(el: AXUIElementRef, attr_name: &str) -> Option<AXUIE
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return None;
         }
@@ -630,7 +630,7 @@ unsafe fn copy_element_array_attr(el: AXUIElementRef, attr_name: &str) -> Vec<AX
     let attr = CFString::new(attr_name);
     let mut out: CFTypeRef = ptr::null();
     unsafe {
-        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &mut out);
+        let err = AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef(), &raw mut out);
         if err != kAXErrorSuccess || out.is_null() {
             return Vec::new();
         }

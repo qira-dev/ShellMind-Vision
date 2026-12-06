@@ -291,9 +291,8 @@ impl InputReleaseCallback for QuartzReleaseCallback {
         let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
             return;
         };
-        let loc = CGEvent::new(src.clone())
-            .map(|e| e.location())
-            .unwrap_or_else(|()| CGPoint::new(0.0, 0.0));
+        let loc =
+            CGEvent::new(src.clone()).map_or_else(|()| CGPoint::new(0.0, 0.0), |e| e.location());
         let (up_ty, cg_btn) = match button {
             HeldMouseButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
             HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
