@@ -38,6 +38,10 @@ struct Cli {
     )]
     host: String,
 
+    /// Use deterministic MockPlatformBackend instead of the host OS native driver.
+    #[arg(long, default_value_t = false, global = true)]
+    mock: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -82,16 +86,24 @@ fn init_logging(logs_dir: &Path, to_stderr: bool) {
     }
 }
 
-fn build_backend() -> Arc<dyn PlatformBackend> {
-    // Native OS backends (Linux/Windows/macOS) will plug in during Phases 3-5.
-    #[cfg(target_os = "linux")]
-    let _ = shellmind_platform_linux::is_supported_target();
-    #[cfg(target_os = "windows")]
-    let _ = shellmind_platform_windows::is_supported_target();
-    #[cfg(target_os = "macos")]
-    let _ = shellmind_platform_macos::is_supported_target();
+fn build_backend(use_mock: bool) -> Arc<dyn PlatformBackend> {
+    if use_mock {
+        return Arc::new(MockPlatformBackend::new());
+    }
 
-    Arc::new(MockPlatformBackend::new())
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(shellmind_platform_linux::LinuxPlatformBackend::new())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(target_os = "windows")]
+        let _ = shellmind_platform_windows::is_supported_target();
+        #[cfg(target_os = "macos")]
+        let _ = shellmind_platform_macos::is_supported_target();
+        Arc::new(MockPlatformBackend::new())
+    }
 }
 
 #[tokio::main]
@@ -110,7 +122,7 @@ async fn main() {
     }
 
     let policy = SafetyPolicy::load_or_default(&paths.policy_file()).unwrap_or_default();
-    let backend = build_backend();
+    let backend = build_backend(cli.mock);
     let bin_hash = current_binary_sha256();
 
     match cli.command {
