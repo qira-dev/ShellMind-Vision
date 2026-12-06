@@ -5,13 +5,13 @@
     "url": "https://github.com/qira-dev"
   },
   "metadata": {
-    "description": "100% Pure-Rust Cross-Platform Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin"
+    "description": "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine in pure Rust"
   },
   "plugins": [
     {
       "name": "shellmind-vision",
       "source": "./",
-      "description": "100% Pure-Rust, Single-Binary Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
+      "description": "Pure-Rust deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
       "version": "1.0.1",
       "icon": "./.claude-plugin/icon.png",
       "author": {
@@ -23,13 +23,14 @@
       "license": "Apache-2.0",
       "category": "automation",
       "keywords": [
-        "vision",
-        "ocr",
-        "accessibility",
-        "computer-use",
-        "svg",
-        "mcp",
         "rust",
+        "mcp",
+        "mcp-server",
+        "ocr",
+        "onnx",
+        "svg",
+        "accessibility",
+        "desktop-automation",
         "cross-platform"
       ]
     }

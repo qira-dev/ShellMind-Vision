@@ -5,7 +5,7 @@
 # Verify release provenance with:
 #   gh attestation verify <archive> --repo qira-dev/ShellMind-Vision
 class ShellmindVision < Formula
-  desc "Pure-Rust cross-platform deterministic OS vision, 124-language Gate-0 OCR, SVG parser & A11y MCP platform"
+  desc "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine"
   homepage "https://github.com/qira-dev/ShellMind-Vision"
   version "1.0.1"
   license "Apache-2.0"

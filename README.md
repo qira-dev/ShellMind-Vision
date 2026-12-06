@@ -6,7 +6,7 @@
   <img alt="ShellMind Vision" src="assets/wordmark-light.svg" width="460">
 </picture>
 
-**100% Pure-Rust, Single-Binary Cross-Platform Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Platform**
+**Deterministic Desktop Vision, 124-Language OCR, SVG Geometry & Native Accessibility MCP Engine**
 
 *Replaces fragile Vision-LLM coordinate guessing and Node.js/Python/AppleScript wrappers with a single **~8.9 MiB** static Pure-Rust daemon—delivering equal native parity across **Linux** (Wayland Portals + X11 + `zbus` AT-SPI2), **Windows** (`PrintWindow`/`BitBlt` + batched COM UIA + WinRT OCR), and **macOS** (Quartz Retina + `AXUIElement` + Apple Vision OCR)—exposing **32 compile-time typed MCP tools**, **5 live resources**, silent background `@eN` UI actions, and a **3-tier script-aware 124-language OCR router**.*
 
