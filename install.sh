@@ -23,7 +23,21 @@ esac
 TARGET="${ARCH_TAG}-${OS_TAG}"
 
 if [ "$VERSION" = "latest" ]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+  # Resolve via web redirect first (avoids unauthenticated GitHub REST API 403 rate limits).
+  VERSION="$(curl -fsSI "https://github.com/${REPO}/releases/latest" \
+    | tr -d '\r' \
+    | sed -n 's|^[Ll]ocation: .*/releases/tag/\([^/?#]*\).*|\1|p' \
+    | head -n1)"
+  if [ -z "$VERSION" ]; then
+    VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+      | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' \
+      | head -n1)"
+  fi
+fi
+
+if [ -z "$VERSION" ]; then
+  echo "Failed to resolve latest release tag for ${REPO}" >&2
+  exit 1
 fi
 
 ARCHIVE="shellmind-vision-${VERSION}-${TARGET}.tar.gz"

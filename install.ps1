@@ -8,8 +8,24 @@ $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture 
 $Target = "$Arch-pc-windows-msvc"
 
 if ($Version -eq "latest") {
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $Version = $Release.tag_name
+    # Resolve via web redirect first (avoids unauthenticated GitHub REST API 403 rate limits).
+    try {
+        $Req = [System.Net.WebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $Req.AllowAutoRedirect = $false
+        $Resp = $Req.GetResponse()
+        $Loc = $Resp.Headers["Location"]
+        $Resp.Close()
+        if ($Loc -match "/releases/tag/([^/?#]+)$") { $Version = $Matches[1] }
+    } catch {
+        if ($_.Exception.Response) {
+            $Loc = $_.Exception.Response.Headers["Location"]
+            if ($Loc -match "/releases/tag/([^/?#]+)$") { $Version = $Matches[1] }
+        }
+    }
+    if ($Version -eq "latest") {
+        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+        $Version = $Release.tag_name
+    }
 }
 
 $Archive = "shellmind-vision-$Version-$Target.zip"
