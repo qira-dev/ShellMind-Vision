@@ -12,13 +12,16 @@ description = "Deterministic Vision, SVG engine (roxmltree+kurbo), Script-Aware 
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
 image.workspace = true
 kurbo.workspace = true
+reqwest.workspace = true
 roxmltree.workspace = true
+schemars.workspace = true
 serde.workspace = true
-sha2.workspace = true
 shellmind-core.workspace = true
 shellmind-platform.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

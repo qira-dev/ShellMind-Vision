@@ -1,0 +1,620 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use kurbo::{Affine, BezPath, Circle, Ellipse, Line, Point, Rect, Shape, Vec2};
+use roxmltree::{Document, Node};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use shellmind_core::policy::{MAX_SVG_BYTES, validate_regular_file};
+use shellmind_core::{LogicalRect, Result, VisionError};
+
+/// Parsed SVG `viewBox` rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SvgViewBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Extracted SVG `<text>` / `<tspan>` element with both user-space and viewport-mapped bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SvgTextItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub text: String,
+    pub user_bbox: LogicalRect,
+    pub viewport_bbox: LogicalRect,
+}
+
+/// Extracted SVG geometric shape (`path`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SvgShapeItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub tag: String,
+    pub user_bbox: LogicalRect,
+    pub viewport_bbox: LogicalRect,
+}
+
+/// Complete structural inspection output for an SVG document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SvgInspection {
+    pub width: f64,
+    pub height: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_box: Option<SvgViewBox>,
+    pub preserve_aspect_ratio: String,
+    pub texts: Vec<SvgTextItem>,
+    pub shapes: Vec<SvgShapeItem>,
+    pub total_elements: usize,
+}
+
+/// Loads an SVG file (validating regular-file & 32 MiB size cap) and parses it.
+pub fn inspect_svg_file(path: &Path, include_shapes: bool) -> Result<SvgInspection> {
+    validate_regular_file(path, MAX_SVG_BYTES)?;
+    let raw = fs::read_to_string(path)?;
+    inspect_svg_str(&raw, include_shapes)
+}
+
+/// Parses an SVG XML string using `roxmltree` + `kurbo` with full affine transforms,
+/// exact Bezier/arc extrema, `<defs>`/`<symbol>`/`<use>`, `<text>`/`<tspan>`, and `viewBox` mapping.
+pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspection> {
+    if svg_xml.len() as u64 > MAX_SVG_BYTES {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "SVG content {} bytes exceeds {} byte limit",
+            svg_xml.len(),
+            MAX_SVG_BYTES
+        )));
+    }
+
+    let doc = Document::parse(svg_xml)
+        .map_err(|e| VisionError::InvalidInput(format!("invalid SVG XML: {e}")))?;
+
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err(VisionError::InvalidInput(format!(
+            "expected root <svg> element, found <{}>",
+            root.tag_name().name()
+        )));
+    }
+
+    let view_box = root.attribute("viewBox").and_then(parse_view_box);
+    let attr_w = root.attribute("width").and_then(parse_length);
+    let attr_h = root.attribute("height").and_then(parse_length);
+
+    let width = attr_w
+        .or_else(|| view_box.map(|vb| vb.width))
+        .unwrap_or(300.0);
+    let height = attr_h
+        .or_else(|| view_box.map(|vb| vb.height))
+        .unwrap_or(150.0);
+
+    let preserve_aspect_ratio = root
+        .attribute("preserveAspectRatio")
+        .unwrap_or("xMidYMid meet")
+        .trim()
+        .to_string();
+
+    let viewport_mapper = build_viewport_affine(view_box, width, height, &preserve_aspect_ratio);
+
+    // Index all elements with an `id` attribute for `<use href="#id">` resolution.
+    let mut id_map: HashMap<&str, Node<'_, '_>> = HashMap::new();
+    for node in doc.descendants() {
+        if node.is_element()
+            && let Some(id) = node.attribute("id")
+        {
+            id_map.insert(id, node);
+        }
+    }
+
+    let mut ctx = WalkContext {
+        id_map: &id_map,
+        viewport_mapper,
+        include_shapes,
+        texts: Vec::new(),
+        shapes: Vec::new(),
+        total_elements: 0,
+        active_use_ids: HashSet::new(),
+    };
+
+    let root_tf = root
+        .attribute("transform")
+        .map_or(Affine::IDENTITY, parse_transform_list);
+
+    for child in root.children() {
+        if child.is_element() {
+            ctx.walk_node(child, root_tf);
+        }
+    }
+
+    Ok(SvgInspection {
+        width,
+        height,
+        view_box,
+        preserve_aspect_ratio,
+        texts: ctx.texts,
+        shapes: ctx.shapes,
+        total_elements: ctx.total_elements,
+    })
+}
+
+struct WalkContext<'a, 'input> {
+    id_map: &'a HashMap<&'a str, Node<'a, 'input>>,
+    viewport_mapper: Affine,
+    include_shapes: bool,
+    texts: Vec<SvgTextItem>,
+    shapes: Vec<SvgShapeItem>,
+    total_elements: usize,
+    active_use_ids: HashSet<String>,
+}
+
+impl<'a, 'input> WalkContext<'a, 'input> {
+    fn walk_node(&mut self, node: Node<'a, 'input>, parent_tf: Affine) {
+        let tag = node.tag_name().name();
+        // Skip non-rendered definition containers unless directly referenced via `<use>`.
+        if matches!(
+            tag,
+            "defs" | "symbol" | "style" | "metadata" | "title" | "desc"
+        ) {
+            return;
+        }
+
+        self.total_elements += 1;
+        let local_tf = node
+            .attribute("transform")
+            .map_or(Affine::IDENTITY, parse_transform_list);
+        let current_tf = parent_tf * local_tf;
+
+        match tag {
+            "svg" => {
+                let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
+                let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
+                let nested_tf = current_tf * Affine::translate((x, y));
+                for child in node.children() {
+                    if child.is_element() {
+                        self.walk_node(child, nested_tf);
+                    }
+                }
+            }
+            "use" => {
+                let href = node
+                    .attribute("href")
+                    .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href")));
+                if let Some(target_id) = href.and_then(|h| h.strip_prefix('#'))
+                    && !self.active_use_ids.contains(target_id)
+                    && let Some(&target_node) = self.id_map.get(target_id)
+                {
+                    let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
+                    let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
+                    let mut use_tf = current_tf * Affine::translate((x, y));
+
+                    // If referencing a `<symbol>` with viewBox and `<use>` has width/height, map it.
+                    if target_node.tag_name().name() == "symbol"
+                        && let Some(sym_vb) =
+                            target_node.attribute("viewBox").and_then(parse_view_box)
+                    {
+                        let uw = node
+                            .attribute("width")
+                            .and_then(parse_length)
+                            .unwrap_or(sym_vb.width);
+                        let uh = node
+                            .attribute("height")
+                            .and_then(parse_length)
+                            .unwrap_or(sym_vb.height);
+                        let par = target_node
+                            .attribute("preserveAspectRatio")
+                            .unwrap_or("xMidYMid meet");
+                        use_tf *= build_viewport_affine(Some(sym_vb), uw, uh, par);
+                    }
+
+                    self.active_use_ids.insert(target_id.to_string());
+                    if target_node.tag_name().name() == "symbol" {
+                        for child in target_node.children() {
+                            if child.is_element() {
+                                self.walk_node(child, use_tf);
+                            }
+                        }
+                    } else {
+                        self.walk_node(target_node, use_tf);
+                    }
+                    self.active_use_ids.remove(target_id);
+                }
+            }
+            "text" => {
+                self.collect_text(node, current_tf);
+            }
+            "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                if let Some(bez) = element_to_bezpath(node) {
+                    let transformed = current_tf * bez;
+                    let user_rect = transformed.bounding_box();
+                    let vp_rect = (self.viewport_mapper * transformed).bounding_box();
+                    if self.include_shapes {
+                        self.shapes.push(SvgShapeItem {
+                            id: node.attribute("id").map(String::from),
+                            tag: tag.to_string(),
+                            user_bbox: kurbo_to_logical(user_rect),
+                            viewport_bbox: kurbo_to_logical(vp_rect),
+                        });
+                    }
+                }
+            }
+            _ => {
+                for child in node.children() {
+                    if child.is_element() {
+                        self.walk_node(child, current_tf);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_text(&mut self, node: Node<'a, 'input>, tf: Affine) {
+        let base_x = node
+            .attribute("x")
+            .and_then(parse_first_number)
+            .unwrap_or(0.0);
+        let base_y = node
+            .attribute("y")
+            .and_then(parse_first_number)
+            .unwrap_or(0.0);
+        let font_size = node
+            .attribute("font-size")
+            .and_then(parse_length)
+            .unwrap_or(16.0);
+
+        let mut cursor_x = base_x;
+        let mut cursor_y = base_y;
+
+        // Collect direct text and `<tspan>` children cleanly.
+        let has_tspan = node
+            .children()
+            .any(|c| c.is_element() && c.tag_name().name() == "tspan");
+
+        if !has_tspan {
+            let text = collect_node_text(node);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let est_w = (trimmed.chars().count() as f64) * font_size * 0.6;
+                let rect = Rect::new(cursor_x, cursor_y - font_size, cursor_x + est_w, cursor_y);
+                self.push_text(node.attribute("id"), trimmed, rect, tf);
+            }
+            return;
+        }
+
+        for child in node.children() {
+            if child.is_text() {
+                let txt = child.text().unwrap_or("").trim();
+                if !txt.is_empty() {
+                    let est_w = (txt.chars().count() as f64) * font_size * 0.6;
+                    let rect =
+                        Rect::new(cursor_x, cursor_y - font_size, cursor_x + est_w, cursor_y);
+                    self.push_text(node.attribute("id"), txt, rect, tf);
+                    cursor_x += est_w;
+                }
+            } else if child.is_element() && child.tag_name().name() == "tspan" {
+                if let Some(x) = child.attribute("x").and_then(parse_first_number) {
+                    cursor_x = x;
+                }
+                if let Some(y) = child.attribute("y").and_then(parse_first_number) {
+                    cursor_y = y;
+                }
+                cursor_x += child
+                    .attribute("dx")
+                    .and_then(parse_first_number)
+                    .unwrap_or(0.0);
+                cursor_y += child
+                    .attribute("dy")
+                    .and_then(parse_first_number)
+                    .unwrap_or(0.0);
+                let span_fs = child
+                    .attribute("font-size")
+                    .and_then(parse_length)
+                    .unwrap_or(font_size);
+                let txt = collect_node_text(child);
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let est_w = (trimmed.chars().count() as f64) * span_fs * 0.6;
+                    let rect = Rect::new(cursor_x, cursor_y - span_fs, cursor_x + est_w, cursor_y);
+                    self.push_text(
+                        child.attribute("id").or_else(|| node.attribute("id")),
+                        trimmed,
+                        rect,
+                        tf,
+                    );
+                    cursor_x += est_w;
+                }
+            }
+        }
+    }
+
+    fn push_text(&mut self, id: Option<&str>, text: &str, local_rect: Rect, tf: Affine) {
+        let path = local_rect.to_path(0.1);
+        let user_rect = (tf * &path).bounding_box();
+        let vp_rect = (self.viewport_mapper * (tf * path)).bounding_box();
+        self.texts.push(SvgTextItem {
+            id: id.map(String::from),
+            text: text.to_string(),
+            user_bbox: kurbo_to_logical(user_rect),
+            viewport_bbox: kurbo_to_logical(vp_rect),
+        });
+    }
+}
+
+fn collect_node_text(node: Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for desc in node.descendants() {
+        if desc.is_text()
+            && let Some(t) = desc.text()
+        {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+fn element_to_bezpath(node: Node<'_, '_>) -> Option<BezPath> {
+    match node.tag_name().name() {
+        "path" => {
+            let d = node.attribute("d")?;
+            BezPath::from_svg(d).ok()
+        }
+        "rect" => {
+            let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
+            let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
+            let w = node
+                .attribute("width")
+                .and_then(parse_length)
+                .unwrap_or(0.0);
+            let h = node
+                .attribute("height")
+                .and_then(parse_length)
+                .unwrap_or(0.0);
+            Some(Rect::new(x, y, x + w, y + h).to_path(0.1))
+        }
+        "circle" => {
+            let cx = node.attribute("cx").and_then(parse_length).unwrap_or(0.0);
+            let cy = node.attribute("cy").and_then(parse_length).unwrap_or(0.0);
+            let r = node.attribute("r").and_then(parse_length).unwrap_or(0.0);
+            Some(Circle::new((cx, cy), r).to_path(0.1))
+        }
+        "ellipse" => {
+            let cx = node.attribute("cx").and_then(parse_length).unwrap_or(0.0);
+            let cy = node.attribute("cy").and_then(parse_length).unwrap_or(0.0);
+            let rx = node.attribute("rx").and_then(parse_length).unwrap_or(0.0);
+            let ry = node.attribute("ry").and_then(parse_length).unwrap_or(0.0);
+            Some(Ellipse::new((cx, cy), (rx, ry), 0.0).to_path(0.1))
+        }
+        "line" => {
+            let x1 = node.attribute("x1").and_then(parse_length).unwrap_or(0.0);
+            let y1 = node.attribute("y1").and_then(parse_length).unwrap_or(0.0);
+            let x2 = node.attribute("x2").and_then(parse_length).unwrap_or(0.0);
+            let y2 = node.attribute("y2").and_then(parse_length).unwrap_or(0.0);
+            Some(Line::new((x1, y1), (x2, y2)).to_path(0.1))
+        }
+        "polyline" | "polygon" => {
+            let pts_attr = node.attribute("points")?;
+            let nums = parse_number_list(pts_attr);
+            if nums.len() < 2 {
+                return None;
+            }
+            let mut path = BezPath::new();
+            path.move_to(Point::new(nums[0], nums[1]));
+            for chunk in nums[2..].chunks_exact(2) {
+                path.line_to(Point::new(chunk[0], chunk[1]));
+            }
+            if node.tag_name().name() == "polygon" {
+                path.close_path();
+            }
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn kurbo_to_logical(r: Rect) -> LogicalRect {
+    if r.is_zero_area() && r.x0 == 0.0 && r.y0 == 0.0 && r.x1 == 0.0 && r.y1 == 0.0 {
+        return LogicalRect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    LogicalRect::new(r.x0, r.y0, (r.x1 - r.x0).max(0.0), (r.y1 - r.y0).max(0.0))
+}
+
+fn build_viewport_affine(
+    view_box: Option<SvgViewBox>,
+    width: f64,
+    height: f64,
+    preserve_aspect_ratio: &str,
+) -> Affine {
+    let Some(vb) = view_box else {
+        return Affine::IDENTITY;
+    };
+    if vb.width <= 0.0 || vb.height <= 0.0 || width <= 0.0 || height <= 0.0 {
+        return Affine::IDENTITY;
+    }
+
+    let parts: Vec<&str> = preserve_aspect_ratio.split_whitespace().collect();
+    let align = parts.first().copied().unwrap_or("xMidYMid");
+    let meet_or_slice = parts.get(1).copied().unwrap_or("meet");
+
+    let sx = width / vb.width;
+    let sy = height / vb.height;
+
+    if align == "none" {
+        return Affine::scale_non_uniform(sx, sy) * Affine::translate((-vb.min_x, -vb.min_y));
+    }
+
+    let scale = if meet_or_slice == "slice" {
+        sx.max(sy)
+    } else {
+        sx.min(sy)
+    };
+
+    let extra_x = width - vb.width * scale;
+    let extra_y = height - vb.height * scale;
+
+    let tx = if align.starts_with("xMin") {
+        0.0
+    } else if align.starts_with("xMax") {
+        extra_x
+    } else {
+        extra_x / 2.0
+    };
+
+    let ty = if align.ends_with("YMin") {
+        0.0
+    } else if align.ends_with("YMax") {
+        extra_y
+    } else {
+        extra_y / 2.0
+    };
+
+    Affine::translate((tx, ty)) * Affine::scale(scale) * Affine::translate((-vb.min_x, -vb.min_y))
+}
+
+fn parse_view_box(s: &str) -> Option<SvgViewBox> {
+    let nums = parse_number_list(s);
+    if nums.len() == 4 {
+        Some(SvgViewBox {
+            min_x: nums[0],
+            min_y: nums[1],
+            width: nums[2],
+            height: nums[3],
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_length(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    let numeric = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    numeric.parse::<f64>().ok()
+}
+
+fn parse_first_number(s: &str) -> Option<f64> {
+    parse_number_list(s).into_iter().next()
+}
+
+fn parse_number_list(s: &str) -> Vec<f64> {
+    s.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<f64>().ok())
+        .collect()
+}
+
+/// Parses an SVG `transform="..."` attribute supporting `translate`, `scale`, `rotate`,
+/// `skewX`, `skewY`, and `matrix`.
+pub fn parse_transform_list(attr: &str) -> Affine {
+    let mut acc = Affine::IDENTITY;
+    let mut rest = attr.trim();
+
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().trim_start_matches(',').trim();
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let args = parse_number_list(&after_open[..close]);
+        let next = match name {
+            "translate" => {
+                let tx = args.first().copied().unwrap_or(0.0);
+                let ty = args.get(1).copied().unwrap_or(0.0);
+                Affine::translate(Vec2::new(tx, ty))
+            }
+            "scale" => {
+                let sx = args.first().copied().unwrap_or(1.0);
+                let sy = args.get(1).copied().unwrap_or(sx);
+                Affine::scale_non_uniform(sx, sy)
+            }
+            "rotate" => {
+                let deg = args.first().copied().unwrap_or(0.0);
+                let rad = deg.to_radians();
+                if args.len() >= 3 {
+                    let cx = args[1];
+                    let cy = args[2];
+                    Affine::translate((cx, cy))
+                        * Affine::rotate(rad)
+                        * Affine::translate((-cx, -cy))
+                } else {
+                    Affine::rotate(rad)
+                }
+            }
+            "skewX" => {
+                let deg = args.first().copied().unwrap_or(0.0);
+                Affine::new([1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0])
+            }
+            "skewY" => {
+                let deg = args.first().copied().unwrap_or(0.0);
+                Affine::new([1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0])
+            }
+            "matrix" if args.len() == 6 => {
+                Affine::new([args[0], args[1], args[2], args[3], args[4], args[5]])
+            }
+            _ => Affine::IDENTITY,
+        };
+        acc *= next;
+        rest = after_open[close + 1..].trim();
+    }
+
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_viewbox_transforms_use_tspan_and_exact_bezier_extrema() {
+        let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 200 100">
+          <defs>
+            <rect id="btn" x="0" y="0" width="40" height="20"/>
+          </defs>
+          <g transform="translate(10, 20)">
+            <use href="#btn" x="5" y="5"/>
+            <path id="curve" d="M 0 50 C 0 0, 100 0, 100 50 Z"/>
+            <text id="lbl" x="10" y="40" font-size="10">
+              <tspan>Hello</tspan>
+              <tspan dx="4" dy="12">World &amp; &lt;Rust&gt;</tspan>
+            </text>
+          </g>
+        </svg>
+        "##;
+
+        let res = inspect_svg_str(svg, true).unwrap();
+        assert_eq!(res.width, 400.0);
+        assert_eq!(res.height, 200.0);
+        assert_eq!(res.texts.len(), 2);
+        assert_eq!(res.texts[0].text, "Hello");
+        assert_eq!(res.texts[1].text, "World & <Rust>");
+
+        // `<use href="#btn">` at (10+5, 20+5) = (15, 25), size 40x20 -> viewport 2x = (30, 50, 80, 40)
+        let btn = res
+            .shapes
+            .iter()
+            .find(|s| s.id.as_deref() == Some("btn"))
+            .unwrap();
+        assert!((btn.user_bbox.x - 15.0).abs() < 1e-6);
+        assert!((btn.user_bbox.y - 25.0).abs() < 1e-6);
+        assert!((btn.viewport_bbox.x - 30.0).abs() < 1e-6);
+        assert!((btn.viewport_bbox.width - 80.0).abs() < 1e-6);
+
+        // Cubic Bezier `M 0 50 C 0 0, 100 0, 100 50`: exact y extrema is 12.5 (NOT control-point 0.0!)
+        // After translate(10, 20): y_min = 32.5, y_max = 70.0 -> height = 37.5
+        let curve = res
+            .shapes
+            .iter()
+            .find(|s| s.id.as_deref() == Some("curve"))
+            .unwrap();
+        assert!((curve.user_bbox.y - 32.5).abs() < 1e-3);
+        assert!((curve.user_bbox.height - 37.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn self_referential_use_does_not_infinite_loop() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="loop"><use href="#loop"/></g></svg>"##;
+        let res = inspect_svg_str(svg, true).unwrap();
+        assert!(res.total_elements >= 1);
+    }
+}

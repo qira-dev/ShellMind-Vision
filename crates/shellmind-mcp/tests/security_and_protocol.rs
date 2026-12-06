@@ -226,4 +226,60 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     .unwrap();
     let monitors_text = res_json["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(monitors_text.contains("mon-left-hidpi"));
+
+    // 7. observe_ui with include_som_image: true returns a real PNG base64 overlay
+    let som_json: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": { "name": "observe_ui", "arguments": { "window_id": "win-1", "include_som_image": true } }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let som_b64 = som_json["result"]["structuredContent"]["som_image_png_base64"]
+        .as_str()
+        .unwrap();
+    assert_ne!(som_b64.len(), 0);
+
+    // 8. inspect_svg parses a real SVG file on disk via roxmltree + kurbo
+    let svg_path = std::env::temp_dir().join(format!("smv-mcp-svg-{}.svg", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &svg_path,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 100 50"><text x="10" y="25">Hello SVG</text></svg>"#,
+    )
+    .unwrap();
+    let svg_json: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "inspect_svg", "arguments": { "file_path": svg_path.to_str().unwrap(), "include_shapes": true } }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&svg_path);
+    assert_eq!(svg_json["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        svg_json["result"]["structuredContent"]["svg"]["texts"][0]["text"],
+        "Hello SVG"
+    );
+
+    // 9. ensure_language(list_only: true) succeeds without network access
+    let lang_json: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": { "name": "ensure_language", "arguments": { "list_only": true } }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(lang_json["result"]["structuredContent"]["ok"], true);
 }

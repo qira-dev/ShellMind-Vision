@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,14 +8,17 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shellmind_core::{
-    AppPaths, CacheKey, ElementFingerprint, FrameCache, IdSpace, LogicalPoint, NativeHandle,
-    OcrBlock, OcrEngineKind, RefRegistry, Result, SafetyPolicy, UiSnapshot, VisionError,
-    compute_ui_diff,
+    AppPaths, CacheKey, CaptureTransform, CapturedFrame, ElementFingerprint, FileOcrCache,
+    FrameCache, IdSpace, LogicalPoint, NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result,
+    SafetyPolicy, UiSnapshot, VisionError, compute_ui_diff, sha256_hex,
 };
 use shellmind_platform::{
     A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, KeyChord, MouseButton, PlatformBackend,
 };
-use shellmind_vision::{flatten_a11y_to_elements, merge_ocr_elements};
+use shellmind_vision::{
+    OcrRouter, detect_visual_boxes, encode_rgba, ensure_languages, find_text_in_blocks,
+    frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file, render_som_overlay_png,
+};
 use uuid::Uuid;
 
 use crate::schemas::{
@@ -26,12 +30,14 @@ use crate::schemas::{
 };
 
 /// Shared runtime state connecting MCP JSON-RPC calls to the native `PlatformBackend`,
-/// `@eN` `RefRegistry`, `SafetyPolicy`, and bounded caches.
+/// `@eN` `RefRegistry`, `SafetyPolicy`, `OcrRouter`, and bounded caches.
 pub struct McpRuntime {
     pub backend: Arc<dyn PlatformBackend>,
     pub refs: RefRegistry,
     pub policy: SafetyPolicy,
     pub frame_cache: FrameCache,
+    pub file_ocr_cache: FileOcrCache,
+    pub ocr_router: OcrRouter,
     pub paths: AppPaths,
     pub binary_sha256: String,
 }
@@ -53,11 +59,14 @@ impl McpRuntime {
         paths: AppPaths,
         binary_sha256: String,
     ) -> Self {
+        let ocr_router = OcrRouter::new(paths.clone());
         Self {
             backend,
             refs: RefRegistry::default(),
             policy,
             frame_cache: FrameCache::default(),
+            file_ocr_cache: FileOcrCache::default(),
+            ocr_router,
             paths,
             binary_sha256,
         }
@@ -92,7 +101,6 @@ impl McpRuntime {
     }
 
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value> {
-        // Normalize backward-compatible aliases.
         let canonical = match name {
             "deep_atspi_tree" => "deep_a11y_tree",
             "atspi_invoke_node" => "a11y_invoke_node",
@@ -111,31 +119,15 @@ impl McpRuntime {
             "batch_actions" => self.handle_batch_actions(parse(args)?).await,
             // Category C
             "screenshot_and_ocr" => self.handle_screenshot_and_ocr(parse(args)?).await,
-            "inspect_image_ocr" => {
-                let _: InspectImageOcrArgs = parse(args)?;
-                Err(VisionError::UnsupportedCapability(
-                    "inspect_image_ocr image OCR pipeline will be enabled in Phase 2 (shellmind-vision)".into(),
-                ))
-            }
-            "find_text_in_image" => {
-                let _: FindTextInImageArgs = parse(args)?;
-                Err(VisionError::UnsupportedCapability(
-                    "find_text_in_image will be enabled in Phase 2 (shellmind-vision)".into(),
-                ))
-            }
+            "inspect_image_ocr" => self.handle_inspect_image_ocr(parse(args)?).await,
+            "find_text_in_image" => self.handle_find_text_in_image(parse(args)?).await,
             "inspect_svg" => {
-                let _: InspectSvgArgs = parse(args)?;
-                Err(VisionError::UnsupportedCapability(
-                    "inspect_svg roxmltree+kurbo parser will be enabled in Phase 2 (shellmind-vision)".into(),
-                ))
+                let a: InspectSvgArgs = parse(args)?;
+                let res = inspect_svg_file(Path::new(&a.file_path), a.include_shapes)?;
+                Ok(json!({ "ok": true, "svg": res }))
             }
             "screenshot" => self.handle_screenshot(parse(args)?).await,
-            "ensure_language" => {
-                let _: EnsureLanguageArgs = parse(args)?;
-                Err(VisionError::UnsupportedCapability(
-                    "ensure_language model downloader will be enabled in Phase 2 (shellmind-vision)".into(),
-                ))
-            }
+            "ensure_language" => self.handle_ensure_language(parse(args)?).await,
             // Category D
             "list_monitors" => {
                 let monitors = self.backend.monitors().list_monitors().await?;
@@ -318,7 +310,7 @@ impl McpRuntime {
         include_ocr: bool,
         languages: &[String],
         ocr_engine: OcrEngineKind,
-    ) -> Result<UiSnapshot> {
+    ) -> Result<(UiSnapshot, CapturedFrame)> {
         let target_window = match window_id {
             Some(id) => self
                 .backend
@@ -344,9 +336,7 @@ impl McpRuntime {
             .await?;
         self.policy.redact_a11y_node(&mut walk.root);
 
-        let mut elements = flatten_a11y_to_elements(&walk.root, &frame.transform, &self.policy);
         let mut ocr_blocks: Vec<OcrBlock> = Vec::new();
-
         if include_ocr {
             let langs = if languages.is_empty() {
                 vec!["eng".to_string()]
@@ -361,13 +351,27 @@ impl McpRuntime {
             );
             if let Some(cached) = self.frame_cache.get(&cache_key) {
                 ocr_blocks = cached;
-            } else if let Some(native) = self.backend.native_ocr() {
-                let blocks = native.recognize(&frame, &langs).await?;
-                self.frame_cache.insert(cache_key, blocks.clone());
-                ocr_blocks = blocks;
+            } else {
+                let outcome = self
+                    .ocr_router
+                    .recognize_frame(&frame, &langs, ocr_engine, self.backend.native_ocr())
+                    .await?;
+                self.frame_cache.insert(cache_key, outcome.blocks.clone());
+                ocr_blocks = outcome.blocks;
             }
-            merge_ocr_elements(&mut elements, &ocr_blocks, &frame.transform, 0.4);
         }
+
+        let visual_boxes = frame_to_rgba(&frame)
+            .map(|rgba| detect_visual_boxes(&rgba, &frame.transform))
+            .unwrap_or_default();
+
+        let elements = fuse_tri_layer(
+            &walk.root,
+            &ocr_blocks,
+            &visual_boxes,
+            &frame.transform,
+            &self.policy,
+        );
 
         let snapshot = UiSnapshot {
             snapshot_id: format!("snap-{}", Uuid::new_v4().simple()),
@@ -380,11 +384,11 @@ impl McpRuntime {
             timed_out: walk.timed_out,
         };
         self.refs.register_snapshot(snapshot.clone());
-        Ok(snapshot)
+        Ok((snapshot, frame))
     }
 
     async fn handle_observe_ui(&self, args: ObserveUiArgs) -> Result<Value> {
-        let snapshot = self
+        let (snapshot, frame) = self
             .capture_snapshot(
                 args.window_id.as_deref(),
                 args.include_ocr,
@@ -405,6 +409,14 @@ impl McpRuntime {
             .and_then(|prev_id| self.refs.get_snapshot(prev_id))
             .map(|prev| compute_ui_diff(&prev, &snapshot));
 
+        let som_image_png_base64 = if args.include_som_image {
+            let rgba = frame_to_rgba(&frame)?;
+            let png = render_som_overlay_png(&rgba, &snapshot.elements, &frame.transform)?;
+            Some(base64::engine::general_purpose::STANDARD.encode(png))
+        } else {
+            None
+        };
+
         Ok(json!({
             "ok": true,
             "snapshot_id": snapshot.snapshot_id,
@@ -412,13 +424,14 @@ impl McpRuntime {
             "compact": compact,
             "diff": diff,
             "elements": snapshot.elements,
+            "som_image_png_base64": som_image_png_base64,
             "truncated": snapshot.truncated,
             "timed_out": snapshot.timed_out
         }))
     }
 
     async fn handle_query_ui(&self, args: QueryUiArgs) -> Result<Value> {
-        let snapshot = self
+        let (snapshot, _) = self
             .capture_snapshot(args.window_id.as_deref(), false, &[], OcrEngineKind::Auto)
             .await?;
 
@@ -462,7 +475,7 @@ impl McpRuntime {
         let initial_snap = self.refs.latest_snapshot();
 
         loop {
-            let snap = self
+            let (snap, _) = self
                 .capture_snapshot(args.window_id.as_deref(), false, &[], OcrEngineKind::Auto)
                 .await?;
             let matched = match args.condition.as_str() {
@@ -583,7 +596,7 @@ impl McpRuntime {
         }
 
         let diff = if args.verify {
-            let post = self
+            let (post, _) = self
                 .capture_snapshot(None, false, &[], OcrEngineKind::Auto)
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
@@ -635,7 +648,7 @@ impl McpRuntime {
         }
 
         let diff = if args.verify {
-            let post = self
+            let (post, _) = self
                 .capture_snapshot(None, false, &[], OcrEngineKind::Auto)
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
@@ -660,8 +673,10 @@ impl McpRuntime {
                 ));
             }
             match Box::pin(self.call_tool(&step.tool, step.args)).await {
-                Ok(res) => results
-                    .push(json!({ "step": idx, "tool": step.tool, "ok": true, "result": res })),
+                Ok(res) => {
+                    results
+                        .push(json!({ "step": idx, "tool": step.tool, "ok": true, "result": res }));
+                }
                 Err(err) => {
                     if args.abort_on_error {
                         return Err(err);
@@ -681,7 +696,9 @@ impl McpRuntime {
     async fn handle_screenshot(&self, args: ScreenshotArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
         let frame = self.backend.capture().capture(target).await?;
-        let rgba_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.rgba);
+        let rgba = frame_to_rgba(&frame)?;
+        let encoded = encode_rgba(&rgba, args.format)?;
+        let image_base64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
         Ok(json!({
             "ok": true,
             "width": frame.width,
@@ -689,8 +706,8 @@ impl McpRuntime {
             "format": args.format,
             "sha256": frame.sha256,
             "transform": frame.transform,
-            "rgba_bytes_len": frame.rgba.len(),
-            "preview_b64_prefix_len": rgba_b64.len()
+            "bytes": encoded.len(),
+            "image_base64": image_base64
         }))
     }
 
@@ -703,20 +720,183 @@ impl McpRuntime {
             args.languages
         };
 
-        let blocks = if let Some(native) = self.backend.native_ocr() {
-            native.recognize(&frame, &langs).await?
-        } else {
-            return Err(VisionError::OcrEngineFailed(
-                "no native OCR engine available on this backend yet".into(),
-            ));
-        };
+        let cache_key = CacheKey::new(
+            &frame.sha256,
+            &langs,
+            args.ocr_engine,
+            frame.transform.cache_fingerprint(),
+        );
+        if let Some(cached) = self.frame_cache.get(&cache_key) {
+            return Ok(json!({
+                "ok": true,
+                "cached": true,
+                "sha256": frame.sha256,
+                "transform": frame.transform,
+                "blocks": cached
+            }));
+        }
+
+        let outcome = self
+            .ocr_router
+            .recognize_frame(&frame, &langs, args.ocr_engine, self.backend.native_ocr())
+            .await?;
+        self.frame_cache.insert(cache_key, outcome.blocks.clone());
 
         Ok(json!({
             "ok": true,
+            "cached": false,
+            "engine_used": outcome.engine_used,
+            "engine_name": outcome.engine_name,
+            "languages": outcome.languages,
             "sha256": frame.sha256,
             "transform": frame.transform,
-            "blocks": blocks
+            "blocks": outcome.blocks
         }))
+    }
+
+    async fn handle_inspect_image_ocr(&self, args: InspectImageOcrArgs) -> Result<Value> {
+        let mut paths_to_scan = Vec::new();
+        if let Some(p) = args.file_path {
+            paths_to_scan.push(p);
+        }
+        paths_to_scan.extend(args.file_paths);
+        if paths_to_scan.is_empty() {
+            return Err(VisionError::InvalidInput(
+                "inspect_image_ocr requires file_path or non-empty file_paths".into(),
+            ));
+        }
+
+        let langs = if args.languages.is_empty() {
+            vec!["eng".to_string()]
+        } else {
+            args.languages
+        };
+
+        let mut results = Vec::with_capacity(paths_to_scan.len());
+        for raw_path in paths_to_scan {
+            let p = Path::new(&raw_path);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            {
+                let svg = inspect_svg_file(p, true)?;
+                results.push(json!({
+                    "file_path": raw_path,
+                    "kind": "svg",
+                    "svg": svg
+                }));
+                continue;
+            }
+
+            let (rgba, raw_bytes) = load_image_file(p)?;
+            let (w, h) = rgba.dimensions();
+            let digest = sha256_hex(&raw_bytes);
+            let transform = CaptureTransform::identity(w, h);
+            let visual_boxes = detect_visual_boxes(&rgba, &transform);
+
+            let frame = CapturedFrame {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw(),
+                transform,
+                captured_at: Utc::now(),
+                sha256: digest.clone(),
+            };
+
+            let cache_key = CacheKey::new(
+                &digest,
+                &langs,
+                args.ocr_engine,
+                transform.cache_fingerprint(),
+            );
+            let blocks = if let Some(cached) = self.file_ocr_cache.get(&cache_key) {
+                cached
+            } else {
+                let outcome = self
+                    .ocr_router
+                    .recognize_frame(&frame, &langs, args.ocr_engine, self.backend.native_ocr())
+                    .await?;
+                self.file_ocr_cache
+                    .insert(cache_key, outcome.blocks.clone());
+                outcome.blocks
+            };
+
+            results.push(json!({
+                "file_path": raw_path,
+                "kind": "raster",
+                "width": w,
+                "height": h,
+                "sha256": digest,
+                "blocks": blocks,
+                "visual_boxes": visual_boxes
+            }));
+        }
+
+        Ok(json!({ "ok": true, "results": results }))
+    }
+
+    async fn handle_find_text_in_image(&self, args: FindTextInImageArgs) -> Result<Value> {
+        let p = Path::new(&args.file_path);
+        let (rgba, raw_bytes) = load_image_file(p)?;
+        let (w, h) = rgba.dimensions();
+        let digest = sha256_hex(&raw_bytes);
+        let transform = CaptureTransform::identity(w, h);
+        let frame = CapturedFrame {
+            width: w,
+            height: h,
+            rgba: rgba.into_raw(),
+            transform,
+            captured_at: Utc::now(),
+            sha256: digest.clone(),
+        };
+
+        let langs = if args.languages.is_empty() {
+            vec!["eng".to_string()]
+        } else {
+            args.languages
+        };
+
+        let cache_key = CacheKey::new(
+            &digest,
+            &langs,
+            OcrEngineKind::Auto,
+            transform.cache_fingerprint(),
+        );
+        let blocks = if let Some(cached) = self.file_ocr_cache.get(&cache_key) {
+            cached
+        } else {
+            let outcome = self
+                .ocr_router
+                .recognize_frame(
+                    &frame,
+                    &langs,
+                    OcrEngineKind::Auto,
+                    self.backend.native_ocr(),
+                )
+                .await?;
+            self.file_ocr_cache
+                .insert(cache_key, outcome.blocks.clone());
+            outcome.blocks
+        };
+
+        let matches = find_text_in_blocks(&blocks, &args.query, args.case_sensitive);
+        Ok(json!({
+            "ok": true,
+            "file_path": args.file_path,
+            "query": args.query,
+            "count": matches.len(),
+            "matches": matches
+        }))
+    }
+
+    async fn handle_ensure_language(&self, args: EnsureLanguageArgs) -> Result<Value> {
+        let status =
+            ensure_languages(&self.paths.models_dir(), &args.languages, args.list_only).await?;
+        if !status.downloaded.is_empty() {
+            self.frame_cache.invalidate_all();
+            self.file_ocr_cache.invalidate_all();
+        }
+        Ok(json!({ "ok": true, "status": status }))
     }
 
     async fn handle_click(&self, args: ClickArgs) -> Result<Value> {

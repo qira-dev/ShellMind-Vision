@@ -1,0 +1,219 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use shellmind_core::{
+    CapturedFrame, ImageFormat, OcrBlock, OcrWord, PhysicalRect, Result, VisionError,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+use crate::preprocess::{encode_rgba, frame_to_rgba, preprocess_for_ocr};
+
+/// Bounded async Tesseract fallback engine (Tier 3 for 123+ languages).
+/// Always propagates errors explicitly as `OCR_ENGINE_FAILED` (never returns silent empty lists).
+#[derive(Debug)]
+pub struct TesseractFallback {
+    limiter: Arc<Semaphore>,
+}
+
+impl TesseractFallback {
+    pub fn new(max_concurrency: usize) -> Self {
+        Self {
+            limiter: Arc::new(Semaphore::new(max_concurrency.max(1))),
+        }
+    }
+
+    pub async fn recognize_frame(
+        &self,
+        frame: &CapturedFrame,
+        languages: &[String],
+        models_dir: &Path,
+    ) -> Result<Vec<OcrBlock>> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| VisionError::OcrEngineFailed("OCR worker pool closed".into()))?;
+
+        let rgba = frame_to_rgba(frame)?;
+        let gray = preprocess_for_ocr(&rgba);
+        let gray_rgba = image::DynamicImage::ImageLuma8(gray).to_rgba8();
+        let png_bytes = encode_rgba(&gray_rgba, ImageFormat::Png)?;
+
+        let lang_arg = languages.join("+");
+        let mut cmd = Command::new("tesseract");
+        cmd.arg("stdin")
+            .arg("stdout")
+            .arg("-l")
+            .arg(&lang_arg)
+            .arg("--psm")
+            .arg("6")
+            .arg("tsv")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if models_dir.is_dir() && has_traineddata(models_dir) {
+            cmd.env("TESSDATA_PREFIX", models_dir);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            VisionError::OcrEngineFailed(format!(
+                "tesseract executable not available ({e}); install tesseract-ocr or configure ONNX/native OCR"
+            ))
+        })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&png_bytes).await?;
+            stdin.shutdown().await?;
+        }
+
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(VisionError::OcrEngineFailed(format!(
+                "tesseract exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let tsv = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_tesseract_tsv(&tsv, frame))
+    }
+}
+
+fn has_traineddata(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut it| {
+        it.any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.path().extension().map(|ext| ext == "traineddata"))
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// Parses Tesseract TSV output into grouped line `OcrBlock`s with word-level boxes and `text_raw`.
+pub fn parse_tesseract_tsv(tsv: &str, frame: &CapturedFrame) -> Vec<OcrBlock> {
+    // Group by (block_num, par_num, line_num)
+    let mut lines: BTreeMap<(i32, i32, i32), Vec<OcrWord>> = BTreeMap::new();
+
+    for (idx, line) in tsv.lines().enumerate() {
+        if idx == 0 {
+            continue; // skip header
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let level: i32 = cols[0].parse().unwrap_or(0);
+        if level != 5 {
+            continue; // word level only
+        }
+        let raw_text = cols[11];
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let block_num: i32 = cols[2].parse().unwrap_or(0);
+        let par_num: i32 = cols[3].parse().unwrap_or(0);
+        let line_num: i32 = cols[4].parse().unwrap_or(0);
+        let left: i32 = cols[6].parse().unwrap_or(0);
+        let top: i32 = cols[7].parse().unwrap_or(0);
+        let width: u32 = cols[8].parse().unwrap_or(0);
+        let height: u32 = cols[9].parse().unwrap_or(0);
+        let conf_raw: f32 = cols[10].parse().unwrap_or(-1.0);
+        if conf_raw < 0.0 || width == 0 || height == 0 {
+            continue;
+        }
+
+        let image_bbox = PhysicalRect::new(left, top, width, height);
+        let logical_bbox = frame.transform.physical_to_logical_rect(image_bbox);
+        let word = OcrWord {
+            text: trimmed.to_string(),
+            text_raw: raw_text.to_string(),
+            confidence: (conf_raw / 100.0).clamp(0.0, 1.0),
+            logical_bbox,
+            image_bbox,
+        };
+        lines
+            .entry((block_num, par_num, line_num))
+            .or_default()
+            .push(word);
+    }
+
+    let mut out = Vec::new();
+    for words in lines.into_values() {
+        if words.is_empty() {
+            continue;
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut conf_sum = 0.0_f32;
+        let mut text_parts = Vec::with_capacity(words.len());
+        let mut raw_parts = Vec::with_capacity(words.len());
+
+        for w in &words {
+            min_x = min_x.min(w.image_bbox.x);
+            min_y = min_y.min(w.image_bbox.y);
+            max_x = max_x.max(w.image_bbox.x + w.image_bbox.width as i32);
+            max_y = max_y.max(w.image_bbox.y + w.image_bbox.height as i32);
+            conf_sum += w.confidence;
+            text_parts.push(w.text.as_str());
+            raw_parts.push(w.text_raw.as_str());
+        }
+
+        let image_bbox = PhysicalRect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(0) as u32,
+            (max_y - min_y).max(0) as u32,
+        );
+        let logical_bbox = frame.transform.physical_to_logical_rect(image_bbox);
+        out.push(OcrBlock {
+            text: text_parts.join(" "),
+            text_raw: raw_parts.join(" "),
+            confidence: conf_sum / (words.len() as f32),
+            logical_bbox,
+            image_bbox,
+            words,
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use shellmind_core::CaptureTransform;
+
+    use super::*;
+
+    #[test]
+    fn parses_tesseract_tsv_into_word_and_line_blocks() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t20\t40\t60\t20\t96.5\tSave\n\
+                   5\t1\t1\t1\t1\t2\t90\t40\t80\t20\t94.5\tChanges\n";
+        let frame = CapturedFrame {
+            width: 400,
+            height: 200,
+            rgba: vec![0; 400 * 200 * 4],
+            transform: CaptureTransform::identity(400, 200),
+            captured_at: Utc::now(),
+            sha256: "test".into(),
+        };
+        let blocks = parse_tesseract_tsv(tsv, &frame);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "Save Changes");
+        assert_eq!(blocks[0].words.len(), 2);
+        assert_eq!(blocks[0].image_bbox, PhysicalRect::new(20, 40, 150, 20));
+    }
+}
