@@ -12,7 +12,8 @@
       "name": "shellmind-vision",
       "source": "./",
       "description": "100% Pure-Rust, Single-Binary Deterministic OS Vision, 124-Language Gate-0 OCR, SVG Parser & Accessibility Automation MCP Plugin for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
-      "version": "1.0.0",
+      "version": "1.0.1",
+      "icon": "./.claude-plugin/icon.png",
       "author": {
         "name": "Qira-Dev",
         "url": "https://github.com/qira-dev/ShellMind-Vision"

@@ -57,7 +57,7 @@ flowchart TB
 ## 3. Cargo Workspace Topology
 
 ```text
-ShellMind_Vision/
+ShellMind-Vision/
 ├── Cargo.toml                          # Workspace manifest (Rust 2024 edition, MSRV pinned)
 ├── ARCHITECTURE_BLUEPRINT.md           # This document
 ├── ROADMAP.md                          # Phased milestones & release matrix
@@ -293,7 +293,7 @@ Packaging **ShellMind Vision** as a first-class AI agent plugin adds **0% runtim
 ### 9.1 Dual-Ready Repository & Embedded Binary Packaging
 1. **Repository Root IS a Valid Plugin:** Pointing Claude Code or any plugin-capable agent directly at the repository root exposes everything immediately:
    ```text
-   ShellMind_Vision/
+   ShellMind-Vision/
    ├── .claude-plugin/plugin.json         # Claude Code manifest ("skills": "./skills/", "mcpServers": "./.mcp.json")
    ├── .mcp.json                          # Stdio singleton proxy (`shellmind-vision stdio`)
    ├── SKILL.md                           # Master agent skill guide (32 tools + Gate 0 language onboarding)

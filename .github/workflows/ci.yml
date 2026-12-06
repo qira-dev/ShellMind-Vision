@@ -6,35 +6,65 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  fmt:
-    name: Rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
   check-and-test:
     name: Build, Clippy & Test (${{ matrix.os }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (Ubuntu)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Validate Unix shell scripts
+        if: runner.os != 'Windows'
+        run: |
+          bash -n install.sh
+          bash -n scripts/run_benchmarks.sh
+
+      - name: Validate PowerShell installer AST (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            throw ($errors | Out-String)
+          }
+
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Locked Workspace Tests
         run: cargo test --workspace --locked
+
+      - name: Offline MCP Protocol & CLI Completions Gate (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}\n' \
+            | cargo run --locked -p shellmind-cli -- --mock stdio --in-process \
+            | grep -q '"shellmind-vision"'
+          cargo run --locked -p shellmind-cli -- completions bash | grep -q 'shellmind-vision'

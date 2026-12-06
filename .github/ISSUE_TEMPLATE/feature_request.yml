@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new MCP tool, AI IDE plugin target, OS capability, or OCR improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow or deterministic grounding capability is currently missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe desired CLI flags, MCP tool schema, or cross-OS behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architecture Fit
+      options:
+        - label: Works cleanly across Linux, Windows, and macOS (or degrades gracefully with explicit error code)
+        - label: Zero external Node.js/Python runtime dependencies

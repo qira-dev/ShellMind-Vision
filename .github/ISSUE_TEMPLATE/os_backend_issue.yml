@@ -1,0 +1,31 @@
+name: OS Backend / OCR Compatibility Issue
+description: Report a Wayland portal, AT-SPI2, Windows UIA/UIPI, macOS TCC/AX, or 124-language OCR edge case.
+title: "[OS/OCR]: "
+labels: ["os-parity", "ocr"]
+body:
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem
+      options:
+        - Linux Wayland Portal / RemoteDesktop
+        - Linux AT-SPI2 / Window Manager (GNOME/Sway/Hyprland/X11)
+        - Windows Win32 / UIA / UIPI / WinRT OCR
+        - macOS Quartz / AXUIElement / Apple Vision OCR
+        - Tier-2 ONNX PP-OCR
+        - Gate-0 / Tier-3 124-Language Tesseract Fallback
+        - Pure-Rust SVG Parser
+    validations:
+      required: true
+  - type: input
+    id: languages
+    attributes:
+      label: Active OCR Language(s) (if applicable)
+      placeholder: 'e.g. ["eng"], ["ben", "eng"], ["jpn", "eng"]'
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & Diagnostics
+      description: Include target app/DE version, DPI scaling factor, and sanitized `shellmind-vision doctor` output.
+    validations:
+      required: true

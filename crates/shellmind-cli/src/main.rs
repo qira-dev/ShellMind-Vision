@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 use fs2::FileExt;
 use image::{Rgba, RgbaImage};
 use plugin_installer::{PluginHost, install_for_host};
@@ -145,6 +146,12 @@ enum Commands {
     },
     /// Run empirical local latency, SVG, contour, SoM, and token-compaction benchmarks.
     Bench,
+    /// Generate shell auto-completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+    Completions {
+        /// Target shell for completion script generation.
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -908,6 +915,10 @@ async fn main() {
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
             );
         }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "shellmind-vision", &mut std::io::stdout());
+        }
         Commands::Status => {
             let url = format!("http://{}:{}/health", cli.host, cli.port);
             if let Some(health) = fetch_health(&cli.host, cli.port).await {
@@ -1039,5 +1050,15 @@ mod tests {
 
         assert_eq!(find_latest_log_file(&dir), Some(log1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completions_subcommand_generates_non_empty_script() {
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        generate(Shell::Bash, &mut cmd, "shellmind-vision", &mut buf);
+        let script = String::from_utf8(buf).expect("valid utf-8 completion script");
+        assert!(script.contains("shellmind-vision"));
+        assert!(script.contains("install-plugin"));
     }
 }

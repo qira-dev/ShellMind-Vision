@@ -1,0 +1,16 @@
+# Enforce deterministic LF line endings across Linux, macOS, and Windows checkouts
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+
+# Binary assets and fixtures
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.gz binary
+*.tar binary
+*.zip binary
+*.onnx binary
+*.traineddata binary

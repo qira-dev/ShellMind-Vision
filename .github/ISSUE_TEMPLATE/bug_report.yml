@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a reproducible crash, wrong coordinate mapping, OCR mismatch, or MCP protocol error.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `shellmind-vision doctor` and paste the sanitized output below.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Display Environment
+      options:
+        - Linux (Wayland — GNOME / Mutter)
+        - Linux (Wayland — Hyprland / Sway / wlroots)
+        - Linux (X11)
+        - Windows 11 / 10 (x86_64)
+        - Windows 11 (ARM64)
+        - macOS (Apple Silicon / aarch64)
+        - macOS (Intel / x86_64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ShellMind Vision Version
+      description: Output of `shellmind-vision --version`
+      placeholder: "shellmind-vision 1.0.1"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior vs actual output.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / MCP Request
+      description: Minimal CLI command or MCP JSON-RPC payload to reproduce.
+      render: shell
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `shellmind-vision doctor`
+      render: json
