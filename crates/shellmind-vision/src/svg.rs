@@ -1,13 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use kurbo::{Affine, BezPath, Circle, Ellipse, Line, Point, Rect, Shape, Vec2};
 use roxmltree::{Document, Node};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use shellmind_core::policy::{MAX_SVG_BYTES, validate_regular_file};
+use shellmind_core::policy::{MAX_SVG_BYTES, read_regular_file_bounded};
 use shellmind_core::{LogicalRect, Result, VisionError};
+
+/// Maximum XML / `<use>` nesting depth allowed while parsing and walking an SVG tree.
+/// Enforced pre-parse to protect both `roxmltree::Document::parse` and `<use>` expansion from
+/// stack overflow on hostile deeply nested inputs.
+pub const MAX_SVG_DEPTH: u32 = 128;
+
+/// Maximum total visited/expanded SVG element evaluations allowed (blocks `<use>` DAG bombs).
+pub const MAX_SVG_EXPANSIONS: usize = 100_000;
 
 /// Parsed SVG `viewBox` rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -51,10 +58,11 @@ pub struct SvgInspection {
     pub total_elements: usize,
 }
 
-/// Loads an SVG file (validating regular-file & 32 MiB size cap) and parses it.
+/// Loads an SVG file (via single-open `fstat` & bounded 32 MiB read) and parses it.
 pub fn inspect_svg_file(path: &Path, include_shapes: bool) -> Result<SvgInspection> {
-    validate_regular_file(path, MAX_SVG_BYTES)?;
-    let raw = fs::read_to_string(path)?;
+    let bytes = read_regular_file_bounded(path, MAX_SVG_BYTES)?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| VisionError::InvalidInput(format!("SVG file is not valid UTF-8: {e}")))?;
     inspect_svg_str(&raw, include_shapes)
 }
 
@@ -68,6 +76,8 @@ pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspect
             MAX_SVG_BYTES
         )));
     }
+
+    check_xml_nesting_depth(svg_xml, MAX_SVG_DEPTH)?;
 
     let doc = Document::parse(svg_xml)
         .map_err(|e| VisionError::InvalidInput(format!("invalid SVG XML: {e}")))?;
@@ -125,7 +135,7 @@ pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspect
 
     for child in root.children() {
         if child.is_element() {
-            ctx.walk_node(child, root_tf);
+            ctx.walk_iterative(child, root_tf)?;
         }
     }
 
@@ -140,6 +150,15 @@ pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspect
     })
 }
 
+enum WalkFrame<'a, 'input> {
+    Visit {
+        node: Node<'a, 'input>,
+        parent_tf: Affine,
+        depth: u32,
+    },
+    ExitUse(String),
+}
+
 struct WalkContext<'a, 'input> {
     id_map: &'a HashMap<&'a str, Node<'a, 'input>>,
     viewport_mapper: Affine,
@@ -151,86 +170,156 @@ struct WalkContext<'a, 'input> {
 }
 
 impl<'a, 'input> WalkContext<'a, 'input> {
-    fn walk_node(&mut self, node: Node<'a, 'input>, parent_tf: Affine) {
-        let tag = node.tag_name().name();
-        // Skip non-rendered definition containers unless directly referenced via `<use>`.
-        if matches!(
-            tag,
-            "defs" | "symbol" | "style" | "metadata" | "title" | "desc"
-        ) {
-            return;
-        }
+    /// Explicit-stack iterative walker (zero call-stack recursion, immune to stack overflow even in
+    /// debug builds on deeply nested `<g>` trees or deep `<use>` chains).
+    fn walk_iterative(&mut self, root_child: Node<'a, 'input>, root_tf: Affine) -> Result<()> {
+        let mut stack: Vec<WalkFrame<'a, 'input>> = vec![WalkFrame::Visit {
+            node: root_child,
+            parent_tf: root_tf,
+            depth: 0,
+        }];
 
-        self.total_elements += 1;
-        let local_tf = node
-            .attribute("transform")
-            .map_or(Affine::IDENTITY, parse_transform_list);
-        let current_tf = parent_tf * local_tf;
-
-        match tag {
-            "svg" => {
-                let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
-                let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
-                let nested_tf = current_tf * Affine::translate((x, y));
-                for child in node.children() {
-                    if child.is_element() {
-                        self.walk_node(child, nested_tf);
-                    }
+        while let Some(frame) = stack.pop() {
+            let (node, parent_tf, depth) = match frame {
+                WalkFrame::ExitUse(id) => {
+                    self.active_use_ids.remove(&id);
+                    continue;
                 }
+                WalkFrame::Visit {
+                    node,
+                    parent_tf,
+                    depth,
+                } => (node, parent_tf, depth),
+            };
+
+            if depth > MAX_SVG_DEPTH {
+                return Err(VisionError::PayloadTooLarge(format!(
+                    "SVG nesting depth exceeded maximum limit ({MAX_SVG_DEPTH})"
+                )));
             }
-            "use" => {
-                let href = node
-                    .attribute("href")
-                    .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href")));
-                if let Some(target_id) = href.and_then(|h| h.strip_prefix('#'))
-                    && !self.active_use_ids.contains(target_id)
-                    && let Some(&target_node) = self.id_map.get(target_id)
-                {
+
+            let tag = node.tag_name().name();
+            // Skip non-rendered definition and paint-server containers unless directly referenced via `<use>`.
+            if matches!(
+                tag,
+                "defs"
+                    | "symbol"
+                    | "style"
+                    | "metadata"
+                    | "title"
+                    | "desc"
+                    | "clipPath"
+                    | "mask"
+                    | "marker"
+                    | "pattern"
+                    | "filter"
+                    | "foreignObject"
+            ) {
+                continue;
+            }
+
+            self.total_elements += 1;
+            if self.total_elements > MAX_SVG_EXPANSIONS {
+                return Err(VisionError::PayloadTooLarge(format!(
+                    "SVG element expansion count exceeded maximum limit ({MAX_SVG_EXPANSIONS})"
+                )));
+            }
+
+            let local_tf = node
+                .attribute("transform")
+                .map_or(Affine::IDENTITY, parse_transform_list);
+            let current_tf = parent_tf * local_tf;
+
+            match tag {
+                "svg" => {
                     let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
                     let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
-                    let mut use_tf = current_tf * Affine::translate((x, y));
-
-                    // If referencing a `<symbol>` with viewBox and `<use>` has width/height, map it.
-                    if target_node.tag_name().name() == "symbol"
-                        && let Some(sym_vb) =
-                            target_node.attribute("viewBox").and_then(parse_view_box)
-                    {
-                        let uw = node
+                    let mut nested_tf = current_tf * Affine::translate((x, y));
+                    if let Some(vb) = node.attribute("viewBox").and_then(parse_view_box) {
+                        let nw = node
                             .attribute("width")
                             .and_then(parse_length)
-                            .unwrap_or(sym_vb.width);
-                        let uh = node
+                            .unwrap_or(vb.width);
+                        let nh = node
                             .attribute("height")
                             .and_then(parse_length)
-                            .unwrap_or(sym_vb.height);
-                        let par = target_node
+                            .unwrap_or(vb.height);
+                        let par = node
                             .attribute("preserveAspectRatio")
                             .unwrap_or("xMidYMid meet");
-                        use_tf *= build_viewport_affine(Some(sym_vb), uw, uh, par);
+                        nested_tf *= build_viewport_affine(Some(vb), nw, nh, par);
                     }
-
-                    self.active_use_ids.insert(target_id.to_string());
-                    if target_node.tag_name().name() == "symbol" {
-                        for child in target_node.children() {
-                            if child.is_element() {
-                                self.walk_node(child, use_tf);
-                            }
-                        }
-                    } else {
-                        self.walk_node(target_node, use_tf);
+                    let children: Vec<_> = node.children().filter(Node::is_element).collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(WalkFrame::Visit {
+                            node: child,
+                            parent_tf: nested_tf,
+                            depth: depth + 1,
+                        });
                     }
-                    self.active_use_ids.remove(target_id);
                 }
-            }
-            "text" => {
-                self.collect_text(node, current_tf);
-            }
-            "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-                if let Some(bez) = element_to_bezpath(node) {
-                    let transformed = current_tf * bez;
-                    let user_rect = transformed.bounding_box();
-                    let vp_rect = (self.viewport_mapper * transformed).bounding_box();
-                    if self.include_shapes {
+                "use" => {
+                    let href = node
+                        .attribute("href")
+                        .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href")));
+                    if let Some(target_id) = href.and_then(|h| h.strip_prefix('#'))
+                        && !self.active_use_ids.contains(target_id)
+                        && let Some(&target_node) = self.id_map.get(target_id)
+                    {
+                        let x = node.attribute("x").and_then(parse_length).unwrap_or(0.0);
+                        let y = node.attribute("y").and_then(parse_length).unwrap_or(0.0);
+                        let mut use_tf = current_tf * Affine::translate((x, y));
+
+                        // If referencing a `<symbol>` with viewBox and `<use>` has width/height, map it.
+                        if target_node.tag_name().name() == "symbol"
+                            && let Some(sym_vb) =
+                                target_node.attribute("viewBox").and_then(parse_view_box)
+                        {
+                            let uw = node
+                                .attribute("width")
+                                .and_then(parse_length)
+                                .unwrap_or(sym_vb.width);
+                            let uh = node
+                                .attribute("height")
+                                .and_then(parse_length)
+                                .unwrap_or(sym_vb.height);
+                            let par = target_node
+                                .attribute("preserveAspectRatio")
+                                .unwrap_or("xMidYMid meet");
+                            use_tf *= build_viewport_affine(Some(sym_vb), uw, uh, par);
+                        }
+
+                        self.active_use_ids.insert(target_id.to_string());
+                        stack.push(WalkFrame::ExitUse(target_id.to_string()));
+                        if target_node.tag_name().name() == "symbol" {
+                            let children: Vec<_> =
+                                target_node.children().filter(Node::is_element).collect();
+                            for child in children.into_iter().rev() {
+                                stack.push(WalkFrame::Visit {
+                                    node: child,
+                                    parent_tf: use_tf,
+                                    depth: depth + 1,
+                                });
+                            }
+                        } else {
+                            stack.push(WalkFrame::Visit {
+                                node: target_node,
+                                parent_tf: use_tf,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                }
+                "text" => {
+                    self.collect_text(node, current_tf);
+                }
+                "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                    if self.include_shapes
+                        && let Some(bez) = element_to_bezpath(node)
+                    {
+                        let transformed = current_tf * bez;
+                        let user_rect = transformed.bounding_box();
+                        let vp_rect = (self.viewport_mapper * transformed).bounding_box();
                         self.shapes.push(SvgShapeItem {
                             id: node.attribute("id").map(String::from),
                             tag: tag.to_string(),
@@ -239,15 +328,20 @@ impl<'a, 'input> WalkContext<'a, 'input> {
                         });
                     }
                 }
-            }
-            _ => {
-                for child in node.children() {
-                    if child.is_element() {
-                        self.walk_node(child, current_tf);
+                _ => {
+                    let children: Vec<_> = node.children().filter(Node::is_element).collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(WalkFrame::Visit {
+                            node: child,
+                            parent_tf: current_tf,
+                            depth: depth + 1,
+                        });
                     }
                 }
             }
         }
+
+        Ok(())
     }
 
     fn collect_text(&mut self, node: Node<'a, 'input>, tf: Affine) {
@@ -342,6 +436,103 @@ impl<'a, 'input> WalkContext<'a, 'input> {
     }
 }
 
+/// O(N) non-recursive XML element depth pre-check run BEFORE `roxmltree::Document::parse`,
+/// guaranteeing hostile deeply-nested XML (`<g>` x 10,000) returns `PayloadTooLarge` instead of
+/// overflowing the thread stack inside `roxmltree`'s parser.
+fn check_xml_nesting_depth(xml: &str, max_depth: u32) -> Result<()> {
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth: u32 = 0;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Handle XML comments `<!-- ... -->`
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel) = xml[i + 4..].find("-->") {
+                i = i + 4 + rel + 3;
+                continue;
+            }
+            break;
+        }
+        // Handle CDATA `<![CDATA[ ... ]]>`
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel) = xml[i + 9..].find("]]>") {
+                i = i + 9 + rel + 3;
+                continue;
+            }
+            break;
+        }
+        // Handle processing instructions `<? ... ?>`
+        if bytes[i..].starts_with(b"<?") {
+            if let Some(rel) = xml[i + 2..].find("?>") {
+                i = i + 2 + rel + 2;
+                continue;
+            }
+            break;
+        }
+        // Handle declarations `<!DOCTYPE ...>` / `<!ENTITY ...>`
+        if bytes[i..].starts_with(b"<!") {
+            let mut quote: Option<u8> = None;
+            let mut j = i + 2;
+            while j < len {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+
+        let is_closing = i + 1 < len && bytes[i + 1] == b'/';
+        let mut quote: Option<u8> = None;
+        let mut j = i + 1;
+        let mut last_non_ws = b'<';
+        while j < len {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                j += 1;
+                break;
+            } else if !b.is_ascii_whitespace() {
+                last_non_ws = b;
+            }
+            j += 1;
+        }
+
+        if is_closing {
+            depth = depth.saturating_sub(1);
+        } else if last_non_ws != b'/' {
+            depth += 1;
+            if depth > max_depth {
+                return Err(VisionError::PayloadTooLarge(format!(
+                    "SVG XML nesting depth exceeded maximum limit ({max_depth})"
+                )));
+            }
+        }
+        i = j;
+    }
+
+    Ok(())
+}
+
 fn collect_node_text(node: Node<'_, '_>) -> String {
     let mut out = String::new();
     for desc in node.descendants() {
@@ -414,7 +605,12 @@ fn element_to_bezpath(node: Node<'_, '_>) -> Option<BezPath> {
 }
 
 fn kurbo_to_logical(r: Rect) -> LogicalRect {
-    if r.is_zero_area() && r.x0 == 0.0 && r.y0 == 0.0 && r.x1 == 0.0 && r.y1 == 0.0 {
+    if !r.x0.is_finite()
+        || !r.y0.is_finite()
+        || !r.x1.is_finite()
+        || !r.y1.is_finite()
+        || (r.is_zero_area() && r.x0 == 0.0 && r.y0 == 0.0 && r.x1 == 0.0 && r.y1 == 0.0)
+    {
         return LogicalRect::new(0.0, 0.0, 0.0, 0.0);
     }
     LogicalRect::new(r.x0, r.y0, (r.x1 - r.x0).max(0.0), (r.y1 - r.y0).max(0.0))
@@ -429,7 +625,17 @@ fn build_viewport_affine(
     let Some(vb) = view_box else {
         return Affine::IDENTITY;
     };
-    if vb.width <= 0.0 || vb.height <= 0.0 || width <= 0.0 || height <= 0.0 {
+    if !vb.min_x.is_finite()
+        || !vb.min_y.is_finite()
+        || !vb.width.is_finite()
+        || !vb.height.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || vb.width <= 0.0
+        || vb.height <= 0.0
+        || width <= 0.0
+        || height <= 0.0
+    {
         return Affine::IDENTITY;
     }
 
@@ -488,8 +694,26 @@ fn parse_view_box(s: &str) -> Option<SvgViewBox> {
 
 fn parse_length(s: &str) -> Option<f64> {
     let trimmed = s.trim();
-    let numeric = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
-    numeric.parse::<f64>().ok()
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unit_start = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')))
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(unit_start);
+    let val = num_part.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let unit = unit_part.trim().to_ascii_lowercase();
+    let factor = match unit.as_str() {
+        "pt" => 96.0 / 72.0,
+        "pc" | "em" | "rem" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "ex" => 8.0,
+        _ => 1.0,
+    };
+    let scaled = val * factor;
+    scaled.is_finite().then_some(scaled)
 }
 
 fn parse_first_number(s: &str) -> Option<f64> {
@@ -499,7 +723,7 @@ fn parse_first_number(s: &str) -> Option<f64> {
 fn parse_number_list(s: &str) -> Vec<f64> {
     s.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|tok| !tok.is_empty())
-        .filter_map(|tok| tok.parse::<f64>().ok())
+        .filter_map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite()))
         .collect()
 }
 
@@ -616,5 +840,55 @@ mod tests {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="loop"><use href="#loop"/></g></svg>"##;
         let res = inspect_svg_str(svg, true).unwrap();
         assert!(res.total_elements >= 1);
+    }
+
+    #[test]
+    fn deep_nesting_returns_payload_too_large_without_stack_overflow() {
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+        for _ in 0..500 {
+            svg.push_str("<g>");
+        }
+        svg.push_str(r#"<rect width="10" height="10"/>"#);
+        for _ in 0..500 {
+            svg.push_str("</g>");
+        }
+        svg.push_str("</svg>");
+
+        let err = inspect_svg_str(&svg, true).unwrap_err();
+        assert!(matches!(err, VisionError::PayloadTooLarge(_)));
+    }
+
+    #[test]
+    fn exponential_use_dag_bomb_returns_payload_too_large() {
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg"><defs>"#);
+        svg.push_str(r#"<g id="g0"><rect width="1" height="1"/></g>"#);
+        for i in 1..=25 {
+            use std::fmt::Write;
+            let _ = write!(
+                svg,
+                r##"<g id="g{i}"><use href="#g{prev}"/><use href="#g{prev}"/></g>"##,
+                prev = i - 1
+            );
+        }
+        svg.push_str(r##"</defs><use href="#g25"/></svg>"##);
+
+        let err = inspect_svg_str(&svg, false).unwrap_err();
+        assert!(matches!(err, VisionError::PayloadTooLarge(_)));
+    }
+
+    #[test]
+    fn non_finite_numbers_and_clip_paths_are_handled_safely() {
+        let svg = r#"
+        <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 NaN 100">
+          <clipPath id="c"><rect x="0" y="0" width="50" height="50"/></clipPath>
+          <mask id="m"><rect x="0" y="0" width="50" height="50"/></mask>
+          <rect id="visible" x="10" y="10" width="20" height="20"/>
+        </svg>
+        "#;
+        let res = inspect_svg_str(svg, true).unwrap();
+        assert!(res.view_box.is_none());
+        assert_eq!(res.shapes.len(), 1);
+        assert_eq!(res.shapes[0].id.as_deref(), Some("visible"));
+        assert!(res.shapes[0].viewport_bbox.x.is_finite());
     }
 }

@@ -7,9 +7,9 @@ use shellmind_core::{
     Result, VisionError,
 };
 use shellmind_platform::{A11yAction, A11yWalkOptions, A11yWalkResult};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -65,11 +65,43 @@ unsafe fn build_cache_request(uia: &IUIAutomation) -> Result<IUIAutomationCacheR
     }
 }
 
+/// RAII COM MTA guard ensuring every UIA operation runs inside an MTA apartment and always
+/// balances `CoInitializeEx` with `CoUninitialize` on drop (rejecting `RPC_E_CHANGED_MODE`).
+struct ComMtaGuard {
+    needs_uninit: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Err(VisionError::Internal(
+                "UIA thread already initialized in incompatible STA apartment (RPC_E_CHANGED_MODE)"
+                    .into(),
+            ));
+        }
+        if hr.is_err() {
+            return Err(VisionError::Internal(format!(
+                "CoInitializeEx(COINIT_MULTITHREADED) failed: {hr:?}"
+            )));
+        }
+        Ok(Self { needs_uninit: true })
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.needs_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Bounded COM MTA UIA tree walker using batched `IUIAutomationCacheRequest` and automatic
-/// Chromium/Electron `WM_GETOBJECT` activation (runs inside a dedicated `spawn_blocking` MTA thread).
+/// Chromium/Electron `WM_GETOBJECT` activation (runs on a dedicated MTA OS thread).
 pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Result<A11yWalkResult> {
+    let _com = ComMtaGuard::enter()?;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| {
                 VisionError::Internal(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
@@ -105,9 +137,10 @@ pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resu
             node_count: 0,
             truncated: false,
             timed_out: false,
-            max_depth: options.max_depth,
-            max_nodes: options.max_nodes,
-            deadline: Instant::now() + Duration::from_millis(options.deadline_ms.max(200)),
+            max_depth: options.max_depth.min(64),
+            max_nodes: options.max_nodes.min(100_000),
+            deadline: Instant::now()
+                + Duration::from_millis(options.deadline_ms.clamp(200, 30_000)),
         };
 
         let root = walk_element(
@@ -128,14 +161,14 @@ pub fn walk_uia_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resu
 }
 
 /// Silent background COM UIA pattern invoker (`Invoke`, `Value`, `Toggle`, `SelectionItem`,
-/// `ExpandCollapse`, `SetFocus`) with HWND-aware root resolution and stale-node fingerprint verification.
+/// `ExpandCollapse`, `SetFocus`) with HWND-aware root resolution and stale-node `(name, role, pid)` verification.
 pub fn invoke_uia_node(
     handle: &NativeHandle,
     fingerprint: &ElementFingerprint,
     action: A11yAction,
 ) -> Result<()> {
+    let _com = ComMtaGuard::enter()?;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| VisionError::Internal(format!("UIA init failed: {e}")))?;
         let walker = uia
@@ -179,17 +212,36 @@ pub fn invoke_uia_node(
         let ctrl_type = current.CurrentControlType().map_or(0, |c| c.0);
         let is_pw = current.CurrentIsPassword().is_ok_and(BOOL::as_bool);
         let live_role = map_uia_control_type(ctrl_type, is_pw);
-        RefRegistry::verify_fingerprint(fingerprint, &live_name, live_role)?;
+        let live_pid = current
+            .CurrentProcessId()
+            .ok()
+            .and_then(|p| u32::try_from(p).ok());
+        RefRegistry::verify_fingerprint_with_pid(fingerprint, &live_name, live_role, live_pid)?;
 
         match action {
             A11yAction::Press => {
-                let pat: IUIAutomationInvokePattern = current
-                    .GetCurrentPatternAs(UIA_InvokePatternId)
-                    .map_err(|e| {
-                        VisionError::UnsupportedCapability(format!("no InvokePattern: {e}"))
-                    })?;
-                pat.Invoke()
-                    .map_err(|e| VisionError::Internal(format!("UIA Invoke failed: {e}")))?;
+                if let Ok(pat) =
+                    current.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    pat.Invoke()
+                        .map_err(|e| VisionError::Internal(format!("UIA Invoke failed: {e}")))?;
+                } else if let Ok(pat) =
+                    current.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    pat.Toggle()
+                        .map_err(|e| VisionError::Internal(format!("UIA Toggle failed: {e}")))?;
+                } else if let Ok(pat) = current
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                {
+                    pat.Select()
+                        .map_err(|e| VisionError::Internal(format!("UIA Select failed: {e}")))?;
+                } else {
+                    return Err(VisionError::UnsupportedCapability(
+                        "UIA element exposes neither InvokePattern, TogglePattern, nor SelectionItemPattern".into(),
+                    ));
+                }
             }
             A11yAction::SetValue(val) => {
                 let pat: IUIAutomationValuePattern = current

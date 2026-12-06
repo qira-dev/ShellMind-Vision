@@ -2,7 +2,7 @@ mod plugin_installer;
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -18,13 +18,14 @@ use shellmind_core::{
     ElementSource, LogicalPoint, SafetyPolicy, UiElement, UiSnapshot, sha256_hex,
 };
 use shellmind_mcp::{
-    AuthConfig, HttpServerState, McpRuntime, run_stdio_http_proxy, run_stdio_in_process, serve_http,
+    AuthConfig, HttpServerState, McpRuntime, run_stdio_http_proxy_with_reconnect,
+    run_stdio_in_process, serve_http,
 };
 use shellmind_platform::{MockPlatformBackend, PlatformBackend};
 use shellmind_vision::{
     allowlisted_languages, compute_auto_language_combo, detect_visual_boxes,
     ensure_languages_with_state, inspect_svg_str, install_onnx_ppocr_models,
-    list_installed_languages, onnx_engine_status, render_som_overlay_png,
+    list_installed_languages, onnx_engine_status, probe_tesseract_binary, render_som_overlay_png,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -51,7 +52,7 @@ struct Cli {
     )]
     port: u16,
 
-    /// Bind host (strictly 127.0.0.1 by default).
+    /// Bind host (strictly loopback 127.0.0.1 / ::1 / localhost unless SHELLMIND_VISION_ALLOW_REMOTE=1).
     #[arg(
         long,
         env = "SHELLMIND_VISION_HOST",
@@ -70,7 +71,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum EngineCommand {
-    /// Show OCR engine readiness (OS-Native, ONNX PP-OCR runtime/models, Tesseract catalog).
+    /// Show OCR engine readiness (OS-Native, ONNX PP-OCR runtime/models, Tesseract binary & catalog).
     Status,
     /// Download optional ONNX PP-OCR models (`det.onnx`, `rec.onnx`, `keys.txt`) into OS cache dir.
     Install {
@@ -120,7 +121,7 @@ enum Commands {
     },
     /// Run live platform & environment self-diagnostics.
     Doctor,
-    /// List or download allowlisted OCR language models (124 tessdata_fast languages, English default).
+    /// List or download allowlisted OCR language models (124 tessdata_fast models, English default).
     /// Supports both `lang list` / `lang active` / `lang add ben` and `lang ben --list --catalog`.
     Lang {
         /// Sub-action (`list`, `active`, `add`) and/or language codes (e.g. `add ben`, `eng ben`, or `all`).
@@ -128,7 +129,7 @@ enum Commands {
         /// Only list installed & active models without downloading.
         #[arg(long, default_value_t = false)]
         list: bool,
-        /// Also include the full 124-language allowlisted catalog in output.
+        /// Also include the full 124-entry allowlisted catalog in output.
         #[arg(long, default_value_t = false)]
         catalog: bool,
     },
@@ -157,6 +158,8 @@ enum Commands {
 #[derive(Debug, Clone)]
 struct DaemonHealth {
     pid: Option<u32>,
+    version: String,
+    mode: String,
     binary_sha256: String,
     raw: serde_json::Value,
 }
@@ -166,6 +169,63 @@ fn current_binary_sha256() -> String {
         .ok()
         .and_then(|p| fs::read(p).ok())
         .map_or_else(|| "unknown".into(), |bytes| sha256_hex(&bytes))
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_bind_host(host: &str) -> std::result::Result<(), String> {
+    if is_loopback_host(host) {
+        return Ok(());
+    }
+    let allow_remote = std::env::var("SHELLMIND_VISION_ALLOW_REMOTE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if allow_remote {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to bind non-loopback host '{host}' without SHELLMIND_VISION_ALLOW_REMOTE=1"
+    ))
+}
+
+fn format_url_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_bind_addr(host: &str, port: u16) -> std::result::Result<SocketAddr, String> {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<SocketAddr> = (bare, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed resolving bind host '{host}:{port}': {e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("no socket addresses resolved for '{host}:{port}'"))
 }
 
 fn init_logging(logs_dir: &Path, to_stderr: bool) {
@@ -212,7 +272,7 @@ fn build_backend(use_mock: bool) -> Arc<dyn PlatformBackend> {
 }
 
 async fn fetch_health(host: &str, port: u16) -> Option<DaemonHealth> {
-    let url = format!("http://{host}:{port}/health");
+    let url = format!("http://{}:{port}/health", format_url_host(host));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1200))
         .build()
@@ -226,6 +286,16 @@ async fn fetch_health(host: &str, port: u16) -> Option<DaemonHealth> {
         .get("pid")
         .and_then(serde_json::Value::as_u64)
         .map(|v| v as u32);
+    let version = raw
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mode = raw
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("native")
+        .to_string();
     let binary_sha256 = raw
         .get("binary_sha256")
         .and_then(serde_json::Value::as_str)
@@ -233,61 +303,122 @@ async fn fetch_health(host: &str, port: u16) -> Option<DaemonHealth> {
         .to_string();
     Some(DaemonHealth {
         pid,
+        version,
+        mode,
         binary_sha256,
         raw,
     })
 }
 
-/// Verifies that `pid` genuinely belongs to a `shellmind-vision` executable before terminating it
-/// (prevents ever killing an unrelated process after OS PID recycling).
-fn verify_pid_is_shellmind(pid: u32) -> bool {
+#[cfg(target_os = "linux")]
+fn read_linux_proc_starttime(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close_paren = stat.rfind(')')?;
+    let after = stat.get(close_paren + 1..)?.trim();
+    // After `(comm)`, field 3 is state (index 0), so field 22 (starttime) is index 19.
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn write_pid_file(path: &Path) {
+    let pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    let body = if let Some(st) = read_linux_proc_starttime(pid) {
+        format!("{pid}:{st}")
+    } else {
+        pid.to_string()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let body = pid.to_string();
+    let _ = fs::write(path, body);
+}
+
+fn read_pid_file(path: &Path) -> Option<(u32, Option<u64>)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if let Some((pid_s, st_s)) = trimmed.split_once(':') {
+        let pid = pid_s.parse::<u32>().ok()?;
+        let st = st_s.parse::<u64>().ok();
+        return Some((pid, st));
+    }
+    Some((trimmed.parse::<u32>().ok()?, None))
+}
+
+fn is_shellmind_exe_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let cleaned = lower
+        .strip_suffix(" (deleted)")
+        .unwrap_or(&lower)
+        .trim_end_matches(".exe");
+    cleaned == "shellmind-vision" || cleaned == "shellmind_vision"
+}
+
+/// Verifies that `pid` genuinely belongs to a `shellmind-vision` executable (and optionally matches
+/// its original Linux kernel `starttime`) before sending any termination signal.
+fn verify_pid_is_shellmind(pid: u32, expected_starttime: Option<u64>) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
-            let s = exe.to_string_lossy().to_ascii_lowercase();
-            if s.contains("shellmind-vision") || s.contains("shellmind_vision") {
-                return true;
+        if let Some(expected) = expected_starttime {
+            match read_linux_proc_starttime(pid) {
+                Some(actual) if actual == expected => {}
+                _ => return false,
             }
         }
-        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let s = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
-            return s.contains("shellmind-vision") || s.contains("shellmind_vision");
-        }
-        false
+        // Strictly check `/proc/{pid}/exe` basename; NEVER fall back to `/proc/{pid}/cmdline`
+        // (which could match unrelated shells/editors opening a `shellmind-vision` file).
+        let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            return false;
+        };
+        let Some(base) = exe.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        is_shellmind_exe_name(base)
     }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = expected_starttime;
         Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
+            .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
             .ok()
             .filter(|o| o.status.success())
             .is_some_and(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                s.contains("shellmind-vision") || s.contains("shellmind_vision")
+                let raw = String::from_utf8_lossy(&o.stdout);
+                let comm = raw.trim();
+                let base = Path::new(comm)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(comm);
+                is_shellmind_exe_name(base)
             })
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = expected_starttime;
         Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output()
             .ok()
             .filter(|o| o.status.success())
             .is_some_and(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                s.contains("shellmind-vision")
+                let raw = String::from_utf8_lossy(&o.stdout);
+                raw.lines().any(|line| {
+                    line.split(',')
+                        .next()
+                        .map(|col| col.trim().trim_matches('"'))
+                        .is_some_and(is_shellmind_exe_name)
+                })
             })
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = expected_starttime;
         false
     }
 }
@@ -337,11 +468,14 @@ fn send_force_stop(pid: u32) -> bool {
 }
 
 async fn stop_daemon(paths: &AppPaths, host: &str, port: u16) -> serde_json::Value {
-    let pid_from_file = fs::read_to_string(paths.pid_file())
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let pid_file_entry = read_pid_file(&paths.pid_file());
     let pid_from_health = fetch_health(host, port).await.and_then(|h| h.pid);
-    let target_pid = pid_from_health.or(pid_from_file);
+    let (target_pid, expected_starttime) = match (pid_from_health, pid_file_entry) {
+        (Some(hp), Some((fp, st))) if hp == fp => (Some(hp), st),
+        (Some(hp), _) => (Some(hp), None),
+        (None, Some((fp, st))) => (Some(fp), st),
+        (None, None) => (None, None),
+    };
 
     let Some(pid) = target_pid else {
         let _ = fs::remove_file(paths.pid_file());
@@ -352,7 +486,7 @@ async fn stop_daemon(paths: &AppPaths, host: &str, port: u16) -> serde_json::Val
         });
     };
 
-    if !verify_pid_is_shellmind(pid) {
+    if !verify_pid_is_shellmind(pid, expected_starttime) {
         let _ = fs::remove_file(paths.pid_file());
         return serde_json::json!({
             "ok": true,
@@ -366,7 +500,9 @@ async fn stop_daemon(paths: &AppPaths, host: &str, port: u16) -> serde_json::Val
     let start = Instant::now();
     let deadline = Duration::from_secs(3);
     while start.elapsed() < deadline {
-        if !verify_pid_is_shellmind(pid) && fetch_health(host, port).await.is_none() {
+        if !verify_pid_is_shellmind(pid, expected_starttime)
+            && fetch_health(host, port).await.is_none()
+        {
             let _ = fs::remove_file(paths.pid_file());
             return serde_json::json!({
                 "ok": true,
@@ -380,7 +516,7 @@ async fn stop_daemon(paths: &AppPaths, host: &str, port: u16) -> serde_json::Val
     }
 
     // Escalate if the daemon did not exit within 3 seconds.
-    if verify_pid_is_shellmind(pid) {
+    if verify_pid_is_shellmind(pid, expected_starttime) {
         let _ = send_force_stop(pid);
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -401,22 +537,68 @@ async fn ensure_daemon_up(
     use_mock: bool,
     bin_hash: &str,
 ) -> std::result::Result<serde_json::Value, String> {
+    validate_bind_host(host)?;
+
+    // Serialize concurrent `up` / `stdio` auto-start attempts across processes via an exclusive OS lock.
+    let startup_lock_path = paths.startup_lock_file();
+    let startup_lock_file = tokio::task::spawn_blocking(move || -> std::io::Result<fs::File> {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&startup_lock_path)?;
+        f.lock_exclusive()?;
+        Ok(f)
+    })
+    .await
+    .map_err(|e| format!("startup lock join failed: {e}"))?
+    .map_err(|e| format!("failed acquiring daemon startup lock: {e}"))?;
+
     let start = Instant::now();
     let mut action = "started";
+    let expected_mode = if use_mock { "mock" } else { "native" };
+    let url_base = format!("http://{}:{port}", format_url_host(host));
+    let my_ver = parse_semver_tuple(env!("CARGO_PKG_VERSION"));
 
     if let Some(health) = fetch_health(host, port).await {
-        if health.binary_sha256 == bin_hash {
+        if health.binary_sha256 == bin_hash && health.mode == expected_mode {
+            drop(startup_lock_file);
             return Ok(serde_json::json!({
                 "ok": true,
                 "action": "already_running",
                 "pid": health.pid,
-                "url": format!("http://{host}:{port}"),
+                "mode": health.mode,
+                "url": url_base,
                 "binary_sha256": health.binary_sha256,
                 "elapsed_ms": start.elapsed().as_millis()
             }));
         }
-        // Version skew detected: transparently restart the stale daemon!
-        action = "restarted_version_skew";
+
+        // Never downgrade-kill a strictly newer daemon running in the same mode.
+        if health.mode == expected_mode
+            && let (Some(running_v), Some(ours)) = (parse_semver_tuple(&health.version), my_ver)
+            && running_v > ours
+        {
+            drop(startup_lock_file);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "already_running_newer_daemon",
+                "pid": health.pid,
+                "running_version": health.version,
+                "client_version": env!("CARGO_PKG_VERSION"),
+                "mode": health.mode,
+                "url": url_base,
+                "binary_sha256": health.binary_sha256,
+                "elapsed_ms": start.elapsed().as_millis()
+            }));
+        }
+
+        // Version skew or mode change detected: transparently restart the stale daemon!
+        action = if health.mode == expected_mode {
+            "restarted_version_skew"
+        } else {
+            "restarted_mode_change"
+        };
         let _ = stop_daemon(paths, host, port).await;
     }
 
@@ -451,21 +633,32 @@ async fn ensure_daemon_up(
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning detached daemon '{}': {e}", exe.display()))?;
     let spawned_pid = child.id();
+
+    // Reap the spawned child asynchronously if it later exits while this client process stays alive
+    // (prevents `<defunct>` zombie processes in long-lived `shellmind-vision stdio` proxies).
+    let _ = std::thread::Builder::new()
+        .name("smv-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 
     let poll_deadline = Duration::from_secs(5);
     while start.elapsed() < poll_deadline {
         if let Some(health) = fetch_health(host, port).await
             && health.binary_sha256 == bin_hash
+            && health.mode == expected_mode
         {
+            drop(startup_lock_file);
             return Ok(serde_json::json!({
                 "ok": true,
                 "action": action,
                 "pid": health.pid.unwrap_or(spawned_pid),
-                "url": format!("http://{host}:{port}"),
+                "mode": health.mode,
+                "url": url_base,
                 "binary_sha256": health.binary_sha256,
                 "elapsed_ms": start.elapsed().as_millis()
             }));
@@ -473,8 +666,9 @@ async fn ensure_daemon_up(
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
+    drop(startup_lock_file);
     Err(format!(
-        "daemon spawned (pid {spawned_pid}) did not become healthy at http://{host}:{port}/health within 5s (inspect logs via `shellmind-vision logs`)"
+        "daemon spawned (pid {spawned_pid}) did not become healthy at {url_base}/health within 5s (inspect logs via `shellmind-vision logs`)"
     ))
 }
 
@@ -550,7 +744,7 @@ async fn handle_logs(
 }
 
 async fn run_benchmarks(backend: &Arc<dyn PlatformBackend>) -> serde_json::Value {
-    // 1. 1000-element SVG parse benchmark (SLO: < 15ms)
+    // 1. 1000-element SVG parse benchmark (SLO: < 15ms local / 50ms CI)
     let mut svg = String::from(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000">"#,
     );
@@ -621,6 +815,7 @@ async fn run_benchmarks(backend: &Arc<dyn PlatformBackend>) -> serde_json::Value
         ocr_blocks: vec![],
         truncated: false,
         timed_out: false,
+        frame_sha256: None,
     };
     let full_bytes = serde_json::to_string(&snap).map_or(0, |s| s.len());
     let compact = snap.to_compact(CompactFormat::Yaml, 250, 32 * 1024);
@@ -708,7 +903,17 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let policy = SafetyPolicy::load_or_default(&paths.policy_file()).unwrap_or_default();
+    // Fail closed on malformed policy.toml instead of silently falling back and dropping blocked_apps.
+    let policy = match SafetyPolicy::load_or_default(&paths.policy_file()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "refusing to start with invalid safety policy '{}': {e}",
+                paths.policy_file().display()
+            );
+            std::process::exit(1);
+        }
+    };
     let backend = build_backend(cli.mock);
     let bin_hash = current_binary_sha256();
 
@@ -762,6 +967,7 @@ async fn main() {
                 let caps = backend.capabilities();
                 let installed_tess = list_installed_languages(&paths.models_dir());
                 let catalog_count = allowlisted_languages().len();
+                let tess_probe = probe_tesseract_binary();
                 let out = serde_json::json!({
                     "ok": true,
                     "native_ocr": {
@@ -769,6 +975,10 @@ async fn main() {
                         "languages": caps.native_ocr_languages
                     },
                     "onnx_ppocr": onnx,
+                    "tesseract_binary": {
+                        "available": tess_probe.is_ok(),
+                        "detail": tess_probe.unwrap_or_else(|e| e)
+                    },
                     "tesseract_models": {
                         "installed": installed_tess,
                         "catalog_total": catalog_count,
@@ -835,13 +1045,33 @@ async fn main() {
                     "Run `shellmind-vision engine status` or `shellmind-vision engine install` to enable Tier-2 ONNX OCR.".into()
                 }),
             });
+            match probe_tesseract_binary() {
+                Ok(banner) => report.checks.push(DoctorCheck {
+                    name: "tesseract_binary".into(),
+                    status: CheckStatus::Ok,
+                    detail: banner,
+                    remediation: None,
+                }),
+                Err(err) => report.checks.push(DoctorCheck {
+                    name: "tesseract_binary".into(),
+                    status: CheckStatus::Warn,
+                    detail: err,
+                    remediation: Some(if cfg!(target_os = "linux") {
+                        "Install Tesseract for 124-language OCR: sudo apt install tesseract-ocr".into()
+                    } else if cfg!(target_os = "macos") {
+                        "Optional for languages beyond Apple Vision: brew install tesseract".into()
+                    } else {
+                        "Optional for languages beyond WinRT OCR: winget install UB-Mannheim.TesseractOCR".into()
+                    }),
+                }),
+            }
             let installed = list_installed_languages(&paths.models_dir());
             let active = compute_auto_language_combo(&paths.models_dir(), &paths.state_dir);
             report.checks.push(DoctorCheck {
                 name: "ocr_language_models".into(),
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "active={active:?}, {} cached model(s) in '{}' ({} languages available in catalog)",
+                    "active={active:?}, {} cached model(s) in '{}' ({} models available in catalog)",
                     installed.len(),
                     paths.models_dir().display(),
                     allowlisted_languages().len()
@@ -914,13 +1144,16 @@ async fn main() {
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
             );
+            if report.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                std::process::exit(1);
+            }
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "shellmind-vision", &mut std::io::stdout());
         }
         Commands::Status => {
-            let url = format!("http://{}:{}/health", cli.host, cli.port);
+            let url = format!("http://{}:{}/health", format_url_host(&cli.host), cli.port);
             if let Some(health) = fetch_health(&cli.host, cli.port).await {
                 let parity = health.binary_sha256 == bin_hash;
                 let mut out = health.raw;
@@ -938,13 +1171,30 @@ async fn main() {
             }
         }
         Commands::Serve => {
+            if let Err(e) = validate_bind_host(&cli.host) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            let addr = match resolve_bind_addr(&cli.host, cli.port) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
             init_logging(&paths.logs_dir, false);
-            let lock_file = OpenOptions::new()
+            let lock_file = match OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(paths.lock_file())
-                .expect("open daemon lock file");
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("failed opening daemon lock file: {e}");
+                    std::process::exit(1);
+                }
+            };
             if lock_file.try_lock_exclusive().is_err() {
                 eprintln!(
                     "another shellmind-vision daemon already holds {}",
@@ -952,16 +1202,19 @@ async fn main() {
                 );
                 std::process::exit(1);
             }
-            let _ = fs::write(paths.pid_file(), std::process::id().to_string());
+            write_pid_file(&paths.pid_file());
 
-            let auth = AuthConfig::load_or_create(&paths.auth_token_file())
-                .expect("initialize bearer token");
+            let auth = match AuthConfig::load_or_create(&paths.auth_token_file()) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("failed initializing bearer token: {e}");
+                    let _ = fs::remove_file(paths.pid_file());
+                    std::process::exit(1);
+                }
+            };
             let runtime = Arc::new(McpRuntime::new(backend, policy, paths.clone(), bin_hash));
             let state = Arc::new(HttpServerState::new(runtime, auth));
 
-            let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
-                .parse()
-                .expect("valid bind socket address");
             tracing::info!("shellmind-vision daemon listening on http://{addr}");
             let res = serve_http(addr, state).await;
             let _ = fs::remove_file(paths.pid_file());
@@ -985,10 +1238,33 @@ async fn main() {
                     eprintln!("failed ensuring singleton daemon: {e}");
                     std::process::exit(1);
                 }
-                let auth = AuthConfig::load_or_create(&paths.auth_token_file())
-                    .expect("load bearer token");
-                let endpoint = format!("http://{}:{}/mcp", cli.host, cli.port);
-                if let Err(e) = run_stdio_http_proxy(&endpoint, &auth.bearer_token).await {
+                let auth = match AuthConfig::load_existing(&paths.auth_token_file()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("failed loading daemon bearer token: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let endpoint = format!("http://{}:{}/mcp", format_url_host(&cli.host), cli.port);
+                let paths_re = paths.clone();
+                let host_re = cli.host.clone();
+                let port_re = cli.port;
+                let mock_re = cli.mock;
+                let hash_re = bin_hash.clone();
+                let res =
+                    run_stdio_http_proxy_with_reconnect(&endpoint, &auth.bearer_token, move || {
+                        let p = paths_re.clone();
+                        let h = host_re.clone();
+                        let bh = hash_re.clone();
+                        async move {
+                            ensure_daemon_up(&p, &h, port_re, mock_re, &bh).await.ok()?;
+                            AuthConfig::load_existing(&p.auth_token_file())
+                                .ok()
+                                .map(|a| a.bearer_token)
+                        }
+                    })
+                    .await;
+                if let Err(e) = res {
                     eprintln!("stdio proxy error: {e}");
                     std::process::exit(1);
                 }
@@ -1002,9 +1278,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recycled_pid_guard_rejects_self_and_zero() {
-        assert!(!verify_pid_is_shellmind(0));
-        assert!(!verify_pid_is_shellmind(std::process::id()));
+    fn recycled_pid_guard_rejects_self_zero_and_non_shellmind_names() {
+        assert!(!verify_pid_is_shellmind(0, None));
+        assert!(!verify_pid_is_shellmind(std::process::id(), None));
+        assert!(is_shellmind_exe_name("shellmind-vision"));
+        assert!(is_shellmind_exe_name("shellmind-vision (deleted)"));
+        assert!(is_shellmind_exe_name("shellmind-vision.exe"));
+        assert!(!is_shellmind_exe_name("bash"));
+        assert!(!is_shellmind_exe_name("vim"));
+    }
+
+    #[test]
+    fn bind_host_guard_allows_loopback_and_rejects_wildcard_by_default() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.50"));
+        assert!(resolve_bind_addr("localhost", 39200).is_ok());
+        assert!(resolve_bind_addr("::1", 39200).is_ok());
+    }
+
+    #[test]
+    fn semver_comparison_prevents_downgrade_kills() {
+        assert!(parse_semver_tuple("2.0.1") > parse_semver_tuple("1.0.1"));
+        assert!(parse_semver_tuple("v2.1.0") > parse_semver_tuple("2.0.1"));
+        assert_eq!(parse_semver_tuple("2.0.1-rc.1"), Some((2, 0, 1)));
     }
 
     #[test]

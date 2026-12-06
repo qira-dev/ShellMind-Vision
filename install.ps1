@@ -1,5 +1,10 @@
 $ErrorActionPreference = "Stop"
 
+# Ensure TLS 1.2 on legacy Windows PowerShell 5.1 hosts.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
 $Repo = if ($env:SHELLMIND_VISION_REPO) { $env:SHELLMIND_VISION_REPO } else { "qira-dev/ShellMind-Vision" }
 $Version = if ($env:SHELLMIND_VISION_VERSION) { $env:SHELLMIND_VISION_VERSION } else { "latest" }
 $InstallDir = if ($env:SHELLMIND_VISION_INSTALL_DIR) { $env:SHELLMIND_VISION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "ShellMindVision\bin" }
@@ -28,6 +33,10 @@ if ($Version -eq "latest") {
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -eq "latest") {
+    throw "Failed to resolve latest release tag for $Repo"
+}
+
 $Archive = "shellmind-vision-$Version-$Target.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("smv-" + [System.Guid]::NewGuid().ToString("N"))
@@ -38,10 +47,19 @@ try {
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
 
     Write-Host "Downloading $Archive..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    $IwrParams = @{}
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $IwrParams["UseBasicParsing"] = $true
+    }
+    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath @IwrParams
+    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath @IwrParams
 
-    $Expected = (Get-Content $SumsPath | Where-Object { $_ -match " $Archive$" } | Select-Object -First 1).Split(" ")[0]
+    $EscapedArchive = [regex]::Escape($Archive)
+    $SumLine = Get-Content $SumsPath | Where-Object { $_ -match ("^[0-9a-fA-F]{64}\s+\*?" + $EscapedArchive + "$") } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($SumLine)) {
+        throw "Checksum entry for '$Archive' not found in SHA256SUMS.txt"
+    }
+    $Expected = ($SumLine -split "\s+")[0]
     $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash
     if ($Actual.ToLower() -ne $Expected.ToLower()) {
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)"
@@ -52,14 +70,21 @@ try {
     $Bin = Join-Path $InstallDir "shellmind-vision.exe"
     Write-Host "Installed shellmind-vision.exe to $Bin"
 
+    $PathParts = ($env:PATH -split ";") | ForEach-Object { $_.TrimEnd("\") }
+    if ($PathParts -notcontains $InstallDir.TrimEnd("\")) {
+        Write-Host ""
+        Write-Host "NOTE: $InstallDir is not currently on your PATH. Add it for future terminals:"
+        Write-Host "  [Environment]::SetEnvironmentVariable('PATH', `$env:PATH + ';$InstallDir', 'User')"
+    }
+
     try { & $Bin up } catch {}
     try { & $Bin doctor } catch {}
 
     Write-Host ""
     Write-Host "Next step - install MCP + Skills + Rules into your AI coding host:"
-    Write-Host "  shellmind-vision.exe install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
-    Write-Host "Add any secondary OCR language on demand (124+ supported):"
-    Write-Host "  shellmind-vision.exe lang add ben   # Bengali (auto-activates ben+eng)"
+    Write-Host "  `"$Bin`" install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
+    Write-Host "Add any secondary OCR language on demand (124 catalog models supported):"
+    Write-Host "  `"$Bin`" lang add ben   # Bengali (auto-activates ben+eng)"
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }

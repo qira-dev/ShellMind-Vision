@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
@@ -30,7 +30,7 @@ const DBNET_MIN_AREA: usize = 12;
 const REC_TARGET_HEIGHT: u32 = 48;
 const REC_MAX_WIDTH: u32 = 640;
 
-static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+static ORT_ENV: Mutex<Option<Arc<Environment>>> = Mutex::new(None);
 
 /// Runtime readiness status for the optional Tier-2 ONNX PP-OCR engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,25 +137,33 @@ impl OnnxPpOcrEngine {
             )));
         }
 
-        let env_res = ORT_ENV.get_or_init(|| {
-            ort::init_from(&runtime_path)
-                .map_err(|e| {
-                    format!(
-                        "failed loading ONNX Runtime '{}': {e}",
-                        runtime_path.display()
-                    )
-                })?
-                .with_name("shellmind-vision-ocr")
-                .build()
-                .map_err(|e| format!("failed initializing ONNX Runtime environment: {e}"))
-        });
-        let env = match env_res {
-            Ok(env) => env,
-            Err(msg) => return Err(VisionError::OcrEngineFailed(msg.clone())),
+        let env = {
+            let mut env_guard = ORT_ENV.lock();
+            if let Some(existing) = env_guard.as_ref() {
+                existing.clone()
+            } else {
+                let built = ort::init_from(&runtime_path)
+                    .map_err(|e| {
+                        VisionError::OcrEngineFailed(format!(
+                            "failed loading ONNX Runtime '{}': {e}",
+                            runtime_path.display()
+                        ))
+                    })?
+                    .with_name("shellmind-vision-ocr")
+                    .build()
+                    .map_err(|e| {
+                        VisionError::OcrEngineFailed(format!(
+                            "failed initializing ONNX Runtime environment: {e}"
+                        ))
+                    })?;
+                let arc = Arc::new(built);
+                *env_guard = Some(arc.clone());
+                arc
+            }
         };
 
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        let mut det_builder = Session::builder(env)
+        let mut det_builder = Session::builder(&env)
             .map_err(|e| {
                 VisionError::OcrEngineFailed(format!("DBNet session builder failed: {e}"))
             })?
@@ -170,7 +178,7 @@ impl OnnxPpOcrEngine {
             ))
         })?;
 
-        let mut rec_builder = Session::builder(env)
+        let mut rec_builder = Session::builder(&env)
             .map_err(|e| {
                 VisionError::OcrEngineFailed(format!("PP-OCR rec session builder failed: {e}"))
             })?
@@ -406,19 +414,72 @@ fn scan_dir_for_ort(dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    matches.sort();
+    matches.sort_by_key(|p| parse_semver_key(p));
     matches.pop()
 }
 
-/// Checks whether a PP-OCR `keys.txt` character dictionary contains glyphs for every requested script.
+/// Extracts numeric version components (e.g., `libonnxruntime.so.1.23.2` -> `[1, 23, 2]`)
+/// so `1.23.2` properly outranks `1.9.0` instead of lexicographical string comparison.
+fn parse_semver_key(path: &Path) -> (Vec<u32>, String) {
+    let fname = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or_default();
+    let nums: Vec<u32> = fname
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+    (nums, fname.to_string())
+}
+
+fn has_any_char(haystack: &str, needles: &[char]) -> bool {
+    haystack.chars().any(|c| needles.contains(&c))
+}
+
+/// Checks whether a PP-OCR `keys.txt` character dictionary contains glyphs (including language-specific
+/// diacritics and Kanji/Traditional sentinels) for every requested language so English/ASCII dicts
+/// never falsely claim coverage of diacritic-heavy Latin or CJK scripts.
 pub fn keys_cover_languages(keys_content: &str, languages: &[String]) -> bool {
     if keys_content.is_empty() {
         return false;
     }
+    let has_ascii = keys_content.chars().any(|c| c.is_ascii_alphabetic());
+    let has_cjk = keys_content
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cyrillic = keys_content
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+
     languages.iter().all(|lang| match lang.as_str() {
-        "eng" | "fra" | "deu" | "spa" | "ita" | "por" | "nld" | "pol" | "tur" | "ind" | "msa"
-        | "swe" | "nor" | "dan" | "fin" | "ces" | "ron" | "vie" | "cat" | "hrv" | "slk" | "slv"
-        | "est" | "lav" | "lit" | "hun" => keys_content.chars().any(|c| c.is_ascii_alphabetic()),
+        "eng" | "ind" | "msa" | "swa" => has_ascii,
+        "fra" => has_ascii && has_any_char(keys_content, &['é', 'è', 'ê', 'ç']),
+        "deu" => has_ascii && has_any_char(keys_content, &['ä', 'ö', 'ü', 'ß']),
+        "spa" => has_ascii && has_any_char(keys_content, &['ñ', 'á', 'é', 'í']),
+        "ita" => has_ascii && has_any_char(keys_content, &['à', 'è', 'é', 'ì', 'ò', 'ù']),
+        "por" => has_ascii && has_any_char(keys_content, &['ã', 'õ', 'ç', 'á']),
+        "nld" => has_ascii && has_any_char(keys_content, &['é', 'ë', 'ï']),
+        "pol" => has_ascii && has_any_char(keys_content, &['ł', 'ą', 'ę', 'ś', 'ź', 'ż']),
+        "tur" => has_ascii && has_any_char(keys_content, &['ğ', 'ş', 'ı', 'İ', 'ç', 'ö', 'ü']),
+        "vie" => {
+            has_ascii
+                && keys_content
+                    .chars()
+                    .any(|c| ('\u{1EA0}'..='\u{1EFF}').contains(&c) || matches!(c, 'đ' | 'Đ'))
+        }
+        "swe" => has_ascii && has_any_char(keys_content, &['å', 'ä', 'ö']),
+        "nor" | "dan" => has_ascii && has_any_char(keys_content, &['æ', 'ø', 'å']),
+        "fin" => has_ascii && has_any_char(keys_content, &['ä', 'ö']),
+        "ces" => has_ascii && has_any_char(keys_content, &['č', 'ř', 'š', 'ž', 'ě']),
+        "ron" => has_ascii && has_any_char(keys_content, &['ă', 'â', 'î', 'ș', 'ț', 'ş', 'ţ']),
+        "cat" => has_ascii && has_any_char(keys_content, &['ç', 'à', 'è', 'ò']),
+        "hrv" | "slv" => has_ascii && has_any_char(keys_content, &['č', 'ć', 'š', 'ž']),
+        "slk" => has_ascii && has_any_char(keys_content, &['č', 'ľ', 'š', 'ž']),
+        "est" => has_ascii && has_any_char(keys_content, &['õ', 'ä', 'ö', 'ü']),
+        "lav" => has_ascii && has_any_char(keys_content, &['ā', 'ē', 'ī', 'ū']),
+        "lit" => has_ascii && has_any_char(keys_content, &['ą', 'č', 'ę', 'ė']),
+        "hun" => has_ascii && has_any_char(keys_content, &['ő', 'ű', 'á', 'é']),
         "ben" | "asm" => keys_content
             .chars()
             .any(|c| ('\u{0980}'..='\u{09FF}').contains(&c)),
@@ -428,18 +489,31 @@ pub fn keys_cover_languages(keys_content: &str, languages: &[String]) -> bool {
         "ara" | "fas" | "urd" | "pus" | "snd" | "uig" => keys_content
             .chars()
             .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)),
-        "chi_sim" | "chi_tra" | "chi_sim_vert" | "chi_tra_vert" => keys_content
-            .chars()
-            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-        "jpn" | "jpn_vert" => keys_content
-            .chars()
-            .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)),
+        "chi_sim" | "chi_sim_vert" => has_cjk,
+        "chi_tra" | "chi_tra_vert" => {
+            has_cjk
+                && has_any_char(
+                    keys_content,
+                    &['個', '國', '門', '體', '學', '點', '為', '這'],
+                )
+        }
+        "jpn" | "jpn_vert" => {
+            has_cjk
+                && keys_content
+                    .chars()
+                    .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
+        }
         "kor" | "kor_vert" => keys_content
             .chars()
             .any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c)),
-        "rus" | "ukr" | "bul" | "srp" | "bel" | "mkd" | "kaz" | "kir" => keys_content
-            .chars()
-            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+        "rus" | "bul" | "mkd" => has_cyrillic,
+        "ukr" => has_cyrillic && has_any_char(keys_content, &['є', 'і', 'ї', 'ґ']),
+        "bel" => has_cyrillic && has_any_char(keys_content, &['ў', 'і']),
+        "srp" => has_cyrillic && has_any_char(keys_content, &['ђ', 'ј', 'љ', 'њ', 'ћ', 'џ']),
+        "kaz" => {
+            has_cyrillic && has_any_char(keys_content, &['ә', 'ғ', 'қ', 'ң', 'ө', 'ұ', 'ү', 'һ'])
+        }
+        "kir" => has_cyrillic && has_any_char(keys_content, &['ө', 'ү', 'ң']),
         "tha" => keys_content
             .chars()
             .any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c)),
@@ -592,15 +666,25 @@ pub fn extract_dbnet_boxes(
                 continue;
             }
 
-            let bh = (max_y - min_y + 1) as f64;
-            // DBNet shrinks ground-truth polygons; apply gentle unclip margin proportional to height.
-            let pad_y = (bh * 0.25).max(1.0);
-            let pad_x = (bh * 0.20).max(1.0);
+            // Project detected component to original-image coordinates first, then apply
+            // resolution-independent DBNet area/perimeter unclip padding in original space.
+            let left = (min_x as f64) * scale_x;
+            let top = (min_y as f64) * scale_y;
+            let right = ((max_x + 1) as f64) * scale_x;
+            let bottom = ((max_y + 1) as f64) * scale_y;
+            let width_orig = (right - left).max(1.0);
+            let height_orig = (bottom - top).max(1.0);
+            let area = width_orig * height_orig;
+            let perim = 2.0 * (width_orig + height_orig);
+            // Standard DBNet unclip distance: `distance = ratio * area / perimeter`, gently bounded.
+            let unclip = (0.35 * area / perim).clamp(1.0, (height_orig * 0.25).max(1.0));
+            let pad_x = unclip;
+            let pad_y = unclip;
 
-            let x0 = ((min_x as f64 - pad_x).max(0.0) * scale_x).floor() as i32;
-            let y0 = ((min_y as f64 - pad_y).max(0.0) * scale_y).floor() as i32;
-            let x1 = (((max_x as f64 + 1.0 + pad_x) * scale_x).ceil() as i32).min(orig_w as i32);
-            let y1 = (((max_y as f64 + 1.0 + pad_y) * scale_y).ceil() as i32).min(orig_h as i32);
+            let x0 = (left - pad_x).max(0.0).floor() as i32;
+            let y0 = (top - pad_y).max(0.0).floor() as i32;
+            let x1 = ((right + pad_x).ceil() as i32).min(orig_w as i32);
+            let y1 = ((bottom + pad_y).ceil() as i32).min(orig_h as i32);
             let rw = (x1 - x0).max(1) as u32;
             let rh = (y1 - y0).max(1) as u32;
 
@@ -827,5 +911,30 @@ mod tests {
         let (text, conf) = ctc_greedy_decode(&probs.view(), &keys);
         assert_eq!(text, "বাংলা");
         assert!((conf - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn semver_dylib_key_ranks_1_23_above_1_9() {
+        let p9 = PathBuf::from("/usr/lib/libonnxruntime.so.1.9.0");
+        let p23 = PathBuf::from("/usr/lib/libonnxruntime.so.1.23.2");
+        assert!(parse_semver_key(&p23) > parse_semver_key(&p9));
+    }
+
+    #[test]
+    fn keys_cover_languages_rejects_ascii_dict_for_diacritic_and_cjk_scripts() {
+        let ascii_dict = "a\nb\nc\nA\nB\nC\n0\n1\n";
+        assert!(keys_cover_languages(ascii_dict, &["eng".into()]));
+        assert!(!keys_cover_languages(ascii_dict, &["vie".into()]));
+        assert!(!keys_cover_languages(ascii_dict, &["fra".into()]));
+        assert!(!keys_cover_languages(ascii_dict, &["deu".into()]));
+        assert!(!keys_cover_languages(ascii_dict, &["ben".into()]));
+
+        // Kana-only dict must not claim Japanese without Kanji
+        assert!(!keys_cover_languages("あ\nい\nア\n", &["jpn".into()]));
+        assert!(keys_cover_languages("あ\n日\n", &["jpn".into()]));
+
+        // Simplified-only dict must not claim Traditional Chinese
+        assert!(!keys_cover_languages("国\n学\n", &["chi_tra".into()]));
+        assert!(keys_cover_languages("國\n學\n", &["chi_tra".into()]));
     }
 }

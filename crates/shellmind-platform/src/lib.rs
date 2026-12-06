@@ -174,6 +174,8 @@ pub trait InputInjector: Send + Sync {
         modifiers: &[Modifier],
     ) -> Result<()>;
 
+    async fn move_cursor(&self, point: LogicalPoint) -> Result<()>;
+
     async fn drag(
         &self,
         from: LogicalPoint,

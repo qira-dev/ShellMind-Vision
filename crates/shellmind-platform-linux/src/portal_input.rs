@@ -1,35 +1,90 @@
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use shellmind_core::{AppPaths, LogicalPoint, Result, VisionError};
+use shellmind_core::paths::write_restricted_file;
+use shellmind_core::{AppPaths, LogicalPoint, LogicalRect, Result, VisionError};
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MessageStream};
 
+use crate::monitors::list_monitors;
 use crate::session::LinuxSession;
 
 /// Persistent XDG Desktop Portal `RemoteDesktop` session for native Wayland pointer & keyboard
 /// injection (works on GNOME, KDE Plasma, Hyprland, Sway, COSMIC without XWayland/uinput).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PortalInputManager {
-    active: Mutex<Option<ActivePortalSession>>,
+    active: Arc<Mutex<Option<ActivePortalSession>>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+struct PortalStream {
+    node_id: u32,
+    bounds: Option<LogicalRect>,
+}
+
+#[derive(Debug, Clone)]
 struct ActivePortalSession {
     conn: Connection,
     session_handle: OwnedObjectPath,
-    stream_id: u32,
+    streams: Vec<PortalStream>,
 }
 
 impl PortalInputManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Best-effort async release triggered from `InputGuard::Drop` when a Wayland Portal
+    /// click/drag/key-chord future is cancelled or errors mid-flight.
+    pub fn spawn_best_effort_release_button(&self, evdev_button: i32) {
+        let active = self.active.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let guard = active.lock().await;
+                if let Some(sess) = guard.as_ref() {
+                    let empty: HashMap<&str, Value<'_>> = HashMap::new();
+                    let _ = sess
+                        .conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.RemoteDesktop"),
+                            "NotifyPointerButton",
+                            &(&sess.session_handle, empty, evdev_button, 0_u32),
+                        )
+                        .await;
+                }
+            });
+        }
+    }
+
+    /// Best-effort async key release triggered from `InputGuard::Drop` on cancellation/error.
+    pub fn spawn_best_effort_release_key(&self, evdev_keycode: i32) {
+        let active = self.active.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let guard = active.lock().await;
+                if let Some(sess) = guard.as_ref() {
+                    let empty: HashMap<&str, Value<'_>> = HashMap::new();
+                    let _ = sess
+                        .conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.RemoteDesktop"),
+                            "NotifyKeyboardKeycode",
+                            &(&sess.session_handle, empty, evdev_keycode, 0_u32),
+                        )
+                        .await;
+                }
+            });
+        }
     }
 
     pub async fn move_pointer(&self, session: &LinuxSession, point: LogicalPoint) -> Result<()> {
@@ -38,6 +93,7 @@ impl PortalInputManager {
             *guard = Some(open_remote_desktop_session(session).await?);
         }
         let active = guard.as_ref().expect("just initialized");
+        let (stream_id, local_x, local_y) = resolve_stream_coords(&active.streams, point)?;
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
         let res = active
             .conn
@@ -46,13 +102,7 @@ impl PortalInputManager {
                 "/org/freedesktop/portal/desktop",
                 Some("org.freedesktop.portal.RemoteDesktop"),
                 "NotifyPointerMotionAbsolute",
-                &(
-                    &active.session_handle,
-                    empty,
-                    active.stream_id,
-                    point.x,
-                    point.y,
-                ),
+                &(&active.session_handle, empty, stream_id, local_x, local_y),
             )
             .await;
         if let Err(e) = res {
@@ -164,7 +214,7 @@ impl PortalInputManager {
 fn restore_token_path() -> Option<PathBuf> {
     AppPaths::resolve()
         .ok()
-        .map(|p| p.state_dir.join("portal_remote_desktop.token"))
+        .map(|p| p.portal_restore_token_file())
 }
 
 fn load_restore_token() -> Option<String> {
@@ -177,12 +227,7 @@ fn load_restore_token() -> Option<String> {
 
 fn save_restore_token(token: &str) {
     if let Some(path) = restore_token_path() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(&path, token).is_ok() {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = write_restricted_file(&path, token.as_bytes());
     }
 }
 
@@ -194,7 +239,7 @@ async fn portal_request(
     expected_req_path: &str,
 ) -> Result<HashMap<String, OwnedValue>> {
     let match_rule = format!(
-        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected_req_path}'"
+        "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response',path='{expected_req_path}'"
     );
     conn.call_method(
         Some("org.freedesktop.DBus"),
@@ -207,58 +252,62 @@ async fn portal_request(
     .map_err(|e| VisionError::Internal(format!("portal AddMatch ({interface}.{method}): {e}")))?;
 
     let mut stream = MessageStream::from(conn);
-    let reply = tokio::time::timeout(Duration::from_secs(5), build_and_call)
+    let outcome = async {
+        let reply = tokio::time::timeout(Duration::from_secs(5), build_and_call)
+            .await
+            .map_err(|_| VisionError::Timeout(format!("{interface}.{method} timed out")))?
+            .map_err(|e| VisionError::PermissionDeniedAccessibility {
+                message: format!("{interface}.{method} failed: {e}"),
+                hint: Some("Ensure xdg-desktop-portal RemoteDesktop backend is available.".into()),
+            })?;
+
+        let actual_path: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|e| VisionError::Internal(format!("portal handle decode: {e}")))?;
+        let actual_str = actual_path.as_str().to_string();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(msg_res) = stream.next().await {
+                let Ok(msg) = msg_res else {
+                    continue;
+                };
+                let header = msg.header();
+                let matches = header
+                    .path()
+                    .is_some_and(|p| p.as_str() == actual_str || p.as_str() == expected_req_path)
+                    && header
+                        .interface()
+                        .is_some_and(|i| i.as_str() == "org.freedesktop.portal.Request")
+                    && header.member().is_some_and(|m| m.as_str() == "Response");
+                if !matches {
+                    continue;
+                }
+                let (code, map): (u32, HashMap<String, OwnedValue>) = msg
+                    .body()
+                    .deserialize()
+                    .map_err(|e| VisionError::Internal(format!("portal Response decode: {e}")))?;
+                if code != 0 {
+                    return Err(VisionError::PermissionDeniedAccessibility {
+                        message: format!("{interface}.{method} denied or cancelled (code={code})"),
+                        hint: Some(
+                            "Approve the Wayland Remote Desktop permission dialog once (token persists)."
+                                .into(),
+                        ),
+                    });
+                }
+                return Ok(map);
+            }
+            Err(VisionError::Internal(format!(
+                "D-Bus stream closed waiting for {interface}.{method}"
+            )))
+        })
         .await
-        .map_err(|_| VisionError::Timeout(format!("{interface}.{method} timed out")))?
-        .map_err(|e| VisionError::PermissionDeniedAccessibility {
-            message: format!("{interface}.{method} failed: {e}"),
-            hint: Some("Ensure xdg-desktop-portal RemoteDesktop backend is available.".into()),
-        })?;
+        .map_err(|_| VisionError::Timeout(format!("timed out waiting for {interface}.{method}")))?
+    }
+    .await;
 
-    let actual_path: OwnedObjectPath = reply
-        .body()
-        .deserialize()
-        .map_err(|e| VisionError::Internal(format!("portal handle decode: {e}")))?;
-    let actual_str = actual_path.as_str().to_string();
-
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
-        while let Some(msg_res) = stream.next().await {
-            let Ok(msg) = msg_res else {
-                continue;
-            };
-            let header = msg.header();
-            let matches = header
-                .path()
-                .is_some_and(|p| p.as_str() == actual_str || p.as_str() == expected_req_path)
-                && header
-                    .interface()
-                    .is_some_and(|i| i.as_str() == "org.freedesktop.portal.Request")
-                && header.member().is_some_and(|m| m.as_str() == "Response");
-            if !matches {
-                continue;
-            }
-            let (code, map): (u32, HashMap<String, OwnedValue>) = msg
-                .body()
-                .deserialize()
-                .map_err(|e| VisionError::Internal(format!("portal Response decode: {e}")))?;
-            if code != 0 {
-                return Err(VisionError::PermissionDeniedAccessibility {
-                    message: format!("{interface}.{method} denied or cancelled (code={code})"),
-                    hint: Some(
-                        "Approve the Wayland Remote Desktop permission dialog once (token persists)."
-                            .into(),
-                    ),
-                });
-            }
-            return Ok(map);
-        }
-        Err(VisionError::Internal(format!(
-            "D-Bus stream closed waiting for {interface}.{method}"
-        )))
-    })
-    .await
-    .map_err(|_| VisionError::Timeout(format!("timed out waiting for {interface}.{method}")))?;
-
+    // Always clean up D-Bus match rule even on error or timeout.
     let _ = conn
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -269,7 +318,7 @@ async fn portal_request(
         )
         .await;
 
-    result
+    outcome
 }
 
 async fn open_remote_desktop_session(session: &LinuxSession) -> Result<ActivePortalSession> {
@@ -339,13 +388,14 @@ async fn open_remote_desktop_session(session: &LinuxSession) -> Result<ActivePor
     )
     .await?;
 
-    // 3. Best-effort ScreenCast.SelectSources so NotifyPointerMotionAbsolute has a valid stream_id.
+    // 3. Request all monitor streams via ScreenCast.SelectSources (`multiple: true`) so
+    //    NotifyPointerMotionAbsolute receives valid per-stream node_ids and local coordinates.
     let tok_sc = format!("smv_sc_src_{}", Uuid::new_v4().simple());
     let req_sc = format!("/org/freedesktop/portal/desktop/request/{sender_token}/{tok_sc}");
     let mut opts_sc: HashMap<&str, Value<'_>> = HashMap::new();
     opts_sc.insert("handle_token", Value::from(tok_sc.as_str()));
     opts_sc.insert("types", Value::from(1_u32)); // MONITOR
-    opts_sc.insert("multiple", Value::from(false));
+    opts_sc.insert("multiple", Value::from(true));
     opts_sc.insert("persist_mode", Value::from(2_u32));
     let _ = portal_request(
         &conn,
@@ -391,18 +441,119 @@ async fn open_remote_desktop_session(session: &LinuxSession) -> Result<ActivePor
         save_restore_token(&new_token);
     }
 
-    // Extract first stream node_id if returned by Start (`a(ua{sv})`).
-    let stream_id = extract_first_stream_id(&start_reply).unwrap_or(0);
+    let mut streams = extract_portal_streams(&start_reply);
+    if streams.len() == 1
+        && streams[0].bounds.is_none()
+        && let Ok(mons) = list_monitors(session).await
+        && let Some(primary) = mons.iter().find(|m| m.primary).or_else(|| mons.first())
+    {
+        streams[0].bounds = Some(primary.logical_bounds);
+    }
 
     Ok(ActivePortalSession {
         conn,
         session_handle,
-        stream_id,
+        streams,
     })
 }
 
-fn extract_first_stream_id(results: &HashMap<String, OwnedValue>) -> Option<u32> {
-    let val = results.get("streams")?;
-    let streams: Vec<(u32, HashMap<String, OwnedValue>)> = val.clone().try_into().ok()?;
-    streams.first().map(|(id, _)| *id)
+fn extract_portal_streams(results: &HashMap<String, OwnedValue>) -> Vec<PortalStream> {
+    let Some(val) = results.get("streams") else {
+        return Vec::new();
+    };
+    let Ok(raw_streams): std::result::Result<Vec<(u32, HashMap<String, OwnedValue>)>, _> =
+        val.clone().try_into()
+    else {
+        return Vec::new();
+    };
+    raw_streams
+        .into_iter()
+        .map(|(node_id, props)| {
+            let pos = props
+                .get("position")
+                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
+            let size = props
+                .get("size")
+                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
+            let bounds = match (pos, size) {
+                (Some((x, y)), Some((w, h))) if w > 0 && h > 0 => Some(LogicalRect::new(
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(w),
+                    f64::from(h),
+                )),
+                (None, Some((w, h))) if w > 0 && h > 0 => {
+                    Some(LogicalRect::new(0.0, 0.0, f64::from(w), f64::from(h)))
+                }
+                _ => None,
+            };
+            PortalStream { node_id, bounds }
+        })
+        .collect()
+}
+
+/// Maps a global logical desktop point to the containing PipeWire stream's `(node_id, local_x, local_y)`.
+/// Fails closed with `UnsupportedCapability` when no monitor stream was granted by the portal.
+fn resolve_stream_coords(streams: &[PortalStream], point: LogicalPoint) -> Result<(u32, f64, f64)> {
+    if streams.is_empty() {
+        return Err(VisionError::UnsupportedCapability(
+            "Wayland RemoteDesktop portal did not grant any monitor stream for absolute pointer motion"
+                .into(),
+        ));
+    }
+
+    // Prefer exact containing stream bounds.
+    for stream in streams {
+        if let Some(b) = stream.bounds
+            && b.contains_point(point)
+        {
+            return Ok((stream.node_id, point.x - b.x, point.y - b.y));
+        }
+    }
+
+    // If a single stream is granted with known bounds, fail explicitly when out-of-bounds
+    // (if multiple streams exist, also report out-of-bounds rather than mis-clicking wrong monitor).
+    if streams.iter().all(|s| s.bounds.is_some()) {
+        return Err(VisionError::InvalidCoordinates(format!(
+            "target logical point ({:.1}, {:.1}) falls outside all granted Wayland portal monitor stream(s)",
+            point.x, point.y
+        )));
+    }
+
+    // Fallback when portal omitted stream geometry metadata: use first stream with origin (0,0).
+    let first = &streams[0];
+    let (ox, oy) = first.bounds.map_or((0.0, 0.0), |b| (b.x, b.y));
+    Ok((first.node_id, point.x - ox, point.y - oy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_multi_monitor_negative_origin_to_stream_local_coords() {
+        let streams = vec![
+            PortalStream {
+                node_id: 41,
+                bounds: Some(LogicalRect::new(-1920.0, 0.0, 1920.0, 1080.0)),
+            },
+            PortalStream {
+                node_id: 42,
+                bounds: Some(LogicalRect::new(0.0, 0.0, 2560.0, 1440.0)),
+            },
+        ];
+        let (sid, lx, ly) = resolve_stream_coords(&streams, LogicalPoint::new(-1600.0, 300.0))
+            .expect("left monitor match");
+        assert_eq!(sid, 41);
+        assert!((lx - 320.0).abs() < 1e-6);
+        assert!((ly - 300.0).abs() < 1e-6);
+
+        let (sid2, lx2, ly2) = resolve_stream_coords(&streams, LogicalPoint::new(500.0, 400.0))
+            .expect("primary monitor match");
+        assert_eq!(sid2, 42);
+        assert!((lx2 - 500.0).abs() < 1e-6);
+        assert!((ly2 - 400.0).abs() < 1e-6);
+
+        assert!(resolve_stream_coords(&[], LogicalPoint::new(10.0, 10.0)).is_err());
+    }
 }

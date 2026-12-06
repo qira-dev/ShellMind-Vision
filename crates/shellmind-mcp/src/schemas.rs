@@ -44,6 +44,10 @@ pub struct ObserveUiArgs {
     pub include_som_image: bool,
     /// Optional max elements cap.
     pub max_nodes: Option<usize>,
+    /// Include full structured `elements` array alongside compact YAML/JSON (default: `true`,
+    /// capped by `max_nodes` and `SafetyPolicy::max_output_bytes`).
+    #[serde(default = "default_true")]
+    pub include_elements: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -53,7 +57,14 @@ pub struct QueryUiArgs {
     pub name_contains: Option<String>,
     pub text_contains: Option<String>,
     pub focused_only: Option<bool>,
+    pub visible_only: Option<bool>,
     pub app_id: Option<String>,
+    /// Run OCR fusion in addition to A11y tree walk (useful for canvas/terminal UIs).
+    #[serde(default)]
+    pub include_ocr: bool,
+    /// OCR language codes when `include_ocr` is enabled.
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -67,6 +78,12 @@ pub struct WaitForArgs {
     pub timeout_ms: u64,
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u64,
+    /// Enable OCR fusion during `text_appears`/`text_disappears` polling.
+    #[serde(default)]
+    pub include_ocr: bool,
+    /// OCR languages when `include_ocr` is enabled.
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 const fn default_wait_timeout_ms() -> u64 {

@@ -314,3 +314,292 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
         json!(["eng"])
     );
 }
+
+#[tokio::test]
+async fn blocked_password_manager_is_denied_across_observation_capture_input_and_a11y() {
+    use shellmind_core::{IdSpace, LogicalRect, WindowInfo};
+
+    let base = std::env::temp_dir().join(format!("smv-policy-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+
+    let backend = Arc::new(MockPlatformBackend::new());
+    backend.add_window(WindowInfo {
+        window_id: "win-vault".into(),
+        id_space: IdSpace::Mock,
+        pid: 4242,
+        app_id: "org.keepassxc.KeePassXC".into(),
+        title: "Personal.kdbx - KeePassXC".into(),
+        focused: true,
+        minimized: false,
+        monitor_id: Some("mon-primary".into()),
+        bounds: LogicalRect::new(50.0, 50.0, 600.0, 400.0),
+    });
+    let runtime = McpRuntime::new(
+        backend,
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // Explicit blocked window_id is denied across observation, capture, A11y, and WM control.
+    assert!(
+        runtime
+            .call_tool("observe_ui", json!({ "window_id": "win-vault" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool("screenshot", json!({ "window_id": "win-vault" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool("screenshot_and_ocr", json!({ "window_id": "win-vault" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool("deep_a11y_tree", json!({ "window_id": "win-vault" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool(
+                "a11y_invoke_node",
+                json!({
+                    "handle_id": "mock://win-vault/copy",
+                    "pid": 4242,
+                    "expect_name": "Copy",
+                    "expect_role": "button",
+                    "action": "press"
+                })
+            )
+            .await
+            .is_err()
+    );
+    // Full-desktop screenshot is also blocked while a non-minimized password manager is visible.
+    assert!(runtime.call_tool("screenshot", json!({})).await.is_err());
+    // Hardware input targeting the blocked window or focused vault is denied.
+    assert!(
+        runtime
+            .call_tool("click", json!({ "x": 100.0, "y": 100.0 }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool("type_text", json!({ "text": "probe" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .call_tool("press_key", json!({ "key": "Return" }))
+            .await
+            .is_err()
+    );
+    // Unknown window_id fails closed with WindowNotFound rather than bypassing policy.
+    assert!(
+        runtime
+            .call_tool(
+                "activate_window",
+                json!({ "window_id": "win-does-not-exist" })
+            )
+            .await
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn http_hardening_case_insensitive_bearer_mode_and_session_isolation() {
+    let addr = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. /health reports runtime mode
+    let health: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["mode"], "mock");
+
+    // 2. Case-insensitive `bearer` scheme succeeds per RFC 7235
+    let lower_bearer = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("bearer {TEST_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lower_bearer.status(), 200);
+
+    // 3. Session-scoped latest snapshot isolation between Session A and Session B
+    let obs_a: Value = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Mcp-Session-Id", "session-a")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "observe_ui", "arguments": { "window_id": "win-1" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_a = obs_a["result"]["structuredContent"]["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let obs_b: Value = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Mcp-Session-Id", "session-b")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "observe_ui", "arguments": { "window_id": "win-2" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_b = obs_b["result"]["structuredContent"]["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(snap_a, snap_b);
+
+    // Reading vision://snapshot/latest for session-a returns snap_a (NOT overwritten by session-b!).
+    let res_a: Value = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Mcp-Session-Id", "session-a")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": { "uri": "vision://snapshot/latest" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let latest_a: Value =
+        serde_json::from_str(res_a["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(latest_a["snapshot_id"], snap_a);
+}
+
+#[tokio::test]
+async fn hover_batch_abort_preservation_and_pixel_screen_changes_work() {
+    let base = std::env::temp_dir().join(format!("smv-ops-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+
+    let backend = Arc::new(MockPlatformBackend::new());
+    let runtime = Arc::new(McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    ));
+
+    // 1. observe_ui + hover executes real move_cursor
+    let obs = runtime
+        .call_tool("observe_ui", json!({ "window_id": "win-1" }))
+        .await
+        .unwrap();
+    let snap_id = obs["snapshot_id"].as_str().unwrap().to_string();
+    let hover = runtime
+        .call_tool(
+            "act",
+            json!({ "ref": "@e4", "action": "hover", "snapshot_id": snap_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hover["ok"], true);
+    assert!(
+        backend
+            .input_log()
+            .iter()
+            .any(|line| line.starts_with("move_cursor("))
+    );
+
+    // 2. batch_actions with abort_on_error preserves executed step 0 when step 1 fails
+    let batch = runtime
+        .call_tool(
+            "batch_actions",
+            json!({
+                "abort_on_error": true,
+                "steps": [
+                    { "tool": "list_monitors", "args": {} },
+                    { "tool": "activate_window", "args": { "window_id": "win-missing" } },
+                    { "tool": "list_windows", "args": {} }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["ok"], false);
+    assert_eq!(batch["aborted_at_step"], 1);
+    assert_eq!(batch["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["steps"][0]["ok"], true);
+    assert_eq!(batch["steps"][1]["ok"], false);
+
+    // 3. wait_for rejects empty target for text_appears
+    assert!(
+        runtime
+            .call_tool(
+                "wait_for",
+                json!({ "condition": "text_appears", "target": "   ", "timeout_ms": 100 })
+            )
+            .await
+            .is_err()
+    );
+
+    // 4. wait_for(screen_changes) detects pixel-only frame SHA-256 mutation even with no prior pixel snapshot
+    let backend_flip = backend.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        backend_flip.set_frame_fill_byte(120);
+    });
+    let wait_res = runtime
+        .call_tool(
+            "wait_for",
+            json!({
+                "condition": "screen_changes",
+                "window_id": "win-1",
+                "timeout_ms": 1000,
+                "poll_interval_ms": 30
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wait_res["ok"], true);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

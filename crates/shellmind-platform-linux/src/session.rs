@@ -119,31 +119,38 @@ impl LinuxSession {
         }
     }
 
-    /// Probes `org.freedesktop.ScreenSaver.GetActive` and returns `Err(ScreenLocked)` when locked.
+    /// Probes both `org.gnome.ScreenSaver` and `org.freedesktop.ScreenSaver` (`GetActive`)
+    /// and returns `Err(ScreenLocked)` when the desktop session is locked.
     pub async fn ensure_unlocked(&self) -> Result<()> {
         let Ok(conn) = self.session_dbus().await else {
             return Ok(());
         };
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_millis(400),
-            conn.call_method(
-                Some("org.freedesktop.ScreenSaver"),
-                "/org/freedesktop/ScreenSaver",
-                Some("org.freedesktop.ScreenSaver"),
-                "GetActive",
-                &(),
+        for (dest, path, iface) in [
+            (
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
             ),
-        )
-        .await;
+            (
+                "org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+            ),
+        ] {
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                conn.call_method(Some(dest), path, Some(iface), "GetActive", &()),
+            )
+            .await;
 
-        if let Ok(Ok(msg)) = reply
-            && let Ok(active) = msg.body().deserialize::<bool>()
-            && active
-        {
-            return Err(VisionError::ScreenLocked {
-                message: "Linux desktop session is locked (org.freedesktop.ScreenSaver active)"
-                    .into(),
-            });
+            if let Ok(Ok(msg)) = reply
+                && let Ok(active) = msg.body().deserialize::<bool>()
+                && active
+            {
+                return Err(VisionError::ScreenLocked {
+                    message: format!("Linux desktop session is locked ({dest} active)"),
+                });
+            }
         }
         Ok(())
     }
@@ -177,7 +184,13 @@ fn find_wayland_socket(runtime_dir: &Path) -> Option<String> {
             }
         })
         .collect();
-    candidates.sort();
+    candidates.sort_by_key(|name| {
+        let num = name
+            .strip_prefix("wayland-")
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        (num, name.clone())
+    });
     candidates.into_iter().next()
 }
 

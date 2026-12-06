@@ -148,6 +148,12 @@ mod backend {
                 .map_err(|e| VisionError::Internal(format!("click join: {e}")))?
         }
 
+        async fn move_cursor(&self, point: LogicalPoint) -> Result<()> {
+            tokio::task::spawn_blocking(move || quartz::move_cursor(point))
+                .await
+                .map_err(|e| VisionError::Internal(format!("move_cursor join: {e}")))?
+        }
+
         async fn drag(
             &self,
             from: LogicalPoint,
@@ -217,7 +223,7 @@ mod backend {
             PlatformCapabilities {
                 os: "macos".into(),
                 display_server: "quartz-coregraphics".into(),
-                zero_copy_capture: quartz::has_screen_recording_permission(),
+                zero_copy_capture: false,
                 occluded_window_capture: quartz::has_screen_recording_permission(),
                 background_a11y_invoke: ax::is_accessibility_trusted(),
                 native_ocr: !langs.is_empty(),

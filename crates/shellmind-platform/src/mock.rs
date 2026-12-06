@@ -26,6 +26,7 @@ pub struct MockPlatformBackend {
     clipboard: RwLock<String>,
     input_log: RwLock<Vec<String>>,
     allowlisted_apps: Vec<AppInfo>,
+    frame_fill_byte: RwLock<u8>,
 }
 
 impl Default for MockPlatformBackend {
@@ -203,11 +204,28 @@ impl MockPlatformBackend {
             clipboard: RwLock::new(String::new()),
             input_log: RwLock::new(Vec::new()),
             allowlisted_apps,
+            frame_fill_byte: RwLock::new(240),
         }
     }
 
     pub fn input_log(&self) -> Vec<String> {
         self.input_log.read().clone()
+    }
+
+    /// Adds a window to the mock desktop (useful for policy & multi-window tests).
+    pub fn add_window(&self, window: WindowInfo) {
+        let mut wins = self.windows.write();
+        if window.focused {
+            for w in wins.iter_mut() {
+                w.focused = false;
+            }
+        }
+        wins.push(window);
+    }
+
+    /// Mutates the synthetic pixel fill byte so subsequent captures produce a distinct frame SHA-256.
+    pub fn set_frame_fill_byte(&self, byte: u8) {
+        *self.frame_fill_byte.write() = byte;
     }
 }
 
@@ -222,7 +240,10 @@ fn find_and_mutate_node(
         .as_ref()
         .is_some_and(|h| h.handle_id == handle_id)
     {
-        if let Err(err) = RefRegistry::verify_fingerprint(fingerprint, &node.name, node.role) {
+        let live_pid = node.native_handle.as_ref().map(|h| h.pid);
+        if let Err(err) =
+            RefRegistry::verify_fingerprint_with_pid(fingerprint, &node.name, node.role, live_pid)
+        {
             return Some(Err(err));
         }
         match action {
@@ -357,7 +378,8 @@ impl ScreenCapturer for MockPlatformBackend {
 
         let width = ((region.width * scale).round() as u32).clamp(1, 320);
         let height = ((region.height * scale).round() as u32).clamp(1, 180);
-        let rgba = vec![240_u8; (width as usize) * (height as usize) * 4];
+        let fill = *self.frame_fill_byte.read();
+        let rgba = vec![fill; (width as usize) * (height as usize) * 4];
         let sha256 = sha256_hex(&rgba);
         let transform = CaptureTransform::from_region(region, width, height, scale)?;
 
@@ -420,6 +442,14 @@ impl InputInjector for MockPlatformBackend {
             "click({:.1},{:.1},{button:?},{kind:?},{modifiers:?})",
             point.x, point.y
         ));
+        Ok(())
+    }
+
+    async fn move_cursor(&self, point: LogicalPoint) -> Result<()> {
+        point.validate()?;
+        self.input_log
+            .write()
+            .push(format!("move_cursor({:.1},{:.1})", point.x, point.y));
         Ok(())
     }
 

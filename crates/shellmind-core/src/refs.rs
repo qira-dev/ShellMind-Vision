@@ -33,9 +33,11 @@ struct RegistryInner {
     snapshots: HashMap<String, UiSnapshot>,
     refs_by_snapshot: HashMap<String, HashMap<String, RefEntry>>,
     latest_snapshot_id: Option<String>,
+    latest_by_session: HashMap<String, String>,
 }
 
-/// Thread-safe, LRU-bounded registry mapping `@e1..@eN` handles to observed `UiElement`s.
+/// Thread-safe, true-LRU-bounded registry mapping `@e1..@eN` handles to observed `UiElement`s,
+/// with per-session latest-snapshot scoping so concurrent MCP clients never alias each other's refs.
 #[derive(Debug)]
 pub struct RefRegistry {
     inner: RwLock<RegistryInner>,
@@ -56,12 +58,24 @@ impl RefRegistry {
                 snapshots: HashMap::new(),
                 refs_by_snapshot: HashMap::new(),
                 latest_snapshot_id: None,
+                latest_by_session: HashMap::new(),
             }),
         }
     }
 
-    /// Stores a snapshot, indexes all its `@eN` elements, and evicts the oldest snapshot if over cap.
+    /// Stores a snapshot in the default session scope, indexes all its `@eN` elements,
+    /// and evicts the least-recently-used snapshot if over cap.
     pub fn register_snapshot(&self, snapshot: UiSnapshot) -> String {
+        self.register_snapshot_for_session(None, snapshot)
+    }
+
+    /// Stores a snapshot scoped to `session_id` (or `"default"` when `None`),
+    /// indexes all its `@eN` elements, and evicts the least-recently-used snapshot if over cap.
+    pub fn register_snapshot_for_session(
+        &self,
+        session_id: Option<&str>,
+        snapshot: UiSnapshot,
+    ) -> String {
         let snap_id = snapshot.snapshot_id.clone();
         let pid = snapshot.window.as_ref().map(|w| w.pid);
 
@@ -80,47 +94,95 @@ impl RefRegistry {
         }
 
         let mut inner = self.inner.write();
-        if !inner.snapshots.contains_key(&snap_id) {
-            inner.order.push_back(snap_id.clone());
+        if inner.snapshots.contains_key(&snap_id) {
+            inner.order.retain(|id| id != &snap_id);
         }
+        inner.order.push_back(snap_id.clone());
         inner.snapshots.insert(snap_id.clone(), snapshot);
         inner.refs_by_snapshot.insert(snap_id.clone(), map);
         inner.latest_snapshot_id = Some(snap_id.clone());
+        if let Some(sid) = session_id {
+            inner
+                .latest_by_session
+                .insert(sid.to_string(), snap_id.clone());
+        } else {
+            inner
+                .latest_by_session
+                .insert("default".to_string(), snap_id.clone());
+        }
 
         while inner.order.len() > inner.max_snapshots {
             if let Some(evicted) = inner.order.pop_front() {
                 inner.snapshots.remove(&evicted);
                 inner.refs_by_snapshot.remove(&evicted);
+                if inner.latest_snapshot_id.as_deref() == Some(evicted.as_str()) {
+                    inner.latest_snapshot_id = inner.order.back().cloned();
+                }
+                inner.latest_by_session.retain(|_, v| v != &evicted);
             }
         }
 
         snap_id
     }
 
-    /// Resolves `@eN` in the specified snapshot (or the latest snapshot when `snapshot_id` is `None`).
+    /// Resolves `@eN` in the specified snapshot (or the default latest snapshot when `snapshot_id` is `None`).
     pub fn resolve(&self, ref_id: &str, snapshot_id: Option<&str>) -> Result<RefEntry> {
+        self.resolve_for_session(None, ref_id, snapshot_id)
+    }
+
+    /// Resolves `@eN` in the specified snapshot (or the session's latest snapshot when `snapshot_id`
+    /// is `None`), refreshing LRU recency so actively-referenced snapshots are retained.
+    pub fn resolve_for_session(
+        &self,
+        session_id: Option<&str>,
+        ref_id: &str,
+        snapshot_id: Option<&str>,
+    ) -> Result<RefEntry> {
         let normalized = normalize_ref_id(ref_id);
-        let inner = self.inner.read();
-        let target_snap = match snapshot_id {
-            Some(id) => id,
-            None => inner.latest_snapshot_id.as_deref().ok_or_else(|| {
-                VisionError::StaleElementRef(format!(
-                    "no UI snapshot registered yet when resolving {normalized}"
-                ))
-            })?,
+        let mut inner = self.inner.write();
+        let target_snap = if let Some(id) = snapshot_id {
+            id.to_string()
+        } else {
+            let scoped = session_id.and_then(|sid| inner.latest_by_session.get(sid).cloned());
+            match scoped {
+                Some(id) => id,
+                None if session_id.is_some() => {
+                    return Err(VisionError::StaleElementRef(format!(
+                        "no UI snapshot registered in this MCP session yet when resolving {normalized}; call observe_ui first or pass snapshot_id"
+                    )));
+                }
+                None => inner
+                    .latest_by_session
+                    .get("default")
+                    .cloned()
+                    .or_else(|| inner.latest_snapshot_id.clone())
+                    .ok_or_else(|| {
+                        VisionError::StaleElementRef(format!(
+                            "no UI snapshot registered yet when resolving {normalized}"
+                        ))
+                    })?,
+            }
         };
 
-        let table = inner.refs_by_snapshot.get(target_snap).ok_or_else(|| {
-            VisionError::StaleElementRef(format!(
-                "snapshot '{target_snap}' expired or unknown when resolving {normalized}"
-            ))
-        })?;
+        let entry = {
+            let table = inner.refs_by_snapshot.get(&target_snap).ok_or_else(|| {
+                VisionError::StaleElementRef(format!(
+                    "snapshot '{target_snap}' expired or unknown when resolving {normalized}"
+                ))
+            })?;
 
-        table.get(&normalized).cloned().ok_or_else(|| {
-            VisionError::StaleElementRef(format!(
-                "element ref '{normalized}' not found in snapshot '{target_snap}'"
-            ))
-        })
+            table.get(&normalized).cloned().ok_or_else(|| {
+                VisionError::StaleElementRef(format!(
+                    "element ref '{normalized}' not found in snapshot '{target_snap}'"
+                ))
+            })?
+        };
+
+        // True LRU promotion: mark `target_snap` as most-recently-used.
+        inner.order.retain(|id| id != &target_snap);
+        inner.order.push_back(target_snap);
+
+        Ok(entry)
     }
 
     /// Verifies that live node metadata matches the recorded fingerprint before silent invocation.
@@ -129,6 +191,26 @@ impl RefRegistry {
         actual_name: &str,
         actual_role: A11yRole,
     ) -> Result<()> {
+        Self::verify_fingerprint_with_pid(expected, actual_name, actual_role, None)
+    }
+
+    /// Verifies live node `(name, role, pid)` against the recorded fingerprint before silent invocation.
+    /// When both expected and actual PIDs are non-zero, a PID mismatch fails closed with `StaleElementRef`.
+    pub fn verify_fingerprint_with_pid(
+        expected: &ElementFingerprint,
+        actual_name: &str,
+        actual_role: A11yRole,
+        actual_pid: Option<u32>,
+    ) -> Result<()> {
+        if let (Some(exp_pid), Some(act_pid)) = (expected.pid, actual_pid)
+            && exp_pid != 0
+            && act_pid != 0
+            && exp_pid != act_pid
+        {
+            return Err(VisionError::StaleElementRef(format!(
+                "stale native node PID mismatch: expected pid {exp_pid}, found pid {act_pid}"
+            )));
+        }
         if expected.expected_role != actual_role || expected.expected_name != actual_name {
             return Err(VisionError::StaleElementRef(format!(
                 "stale native node: expected ({:?}, {:?}), found ({:?}, {:?})",
@@ -139,12 +221,27 @@ impl RefRegistry {
     }
 
     pub fn get_snapshot(&self, snapshot_id: &str) -> Option<UiSnapshot> {
-        self.inner.read().snapshots.get(snapshot_id).cloned()
+        let mut inner = self.inner.write();
+        let snap = inner.snapshots.get(snapshot_id).cloned()?;
+        inner.order.retain(|id| id != snapshot_id);
+        inner.order.push_back(snapshot_id.to_string());
+        Some(snap)
     }
 
     pub fn latest_snapshot(&self) -> Option<UiSnapshot> {
+        self.latest_snapshot_for_session(None)
+    }
+
+    pub fn latest_snapshot_for_session(&self, session_id: Option<&str>) -> Option<UiSnapshot> {
         let inner = self.inner.read();
-        let id = inner.latest_snapshot_id.as_deref()?;
+        let id = match session_id {
+            Some(sid) => inner.latest_by_session.get(sid).map(String::as_str)?,
+            None => inner
+                .latest_by_session
+                .get("default")
+                .map(String::as_str)
+                .or(inner.latest_snapshot_id.as_deref())?,
+        };
         inner.snapshots.get(id).cloned()
     }
 
@@ -195,31 +292,65 @@ mod tests {
                 native_handle: None,
             }],
             ocr_blocks: vec![],
+            frame_sha256: None,
             truncated: false,
             timed_out: false,
         }
     }
 
     #[test]
-    fn lru_eviction_and_ref_resolution() {
+    fn lru_eviction_session_scoping_and_pid_fingerprint() {
         let reg = RefRegistry::new(2);
-        reg.register_snapshot(make_snap("s1", "First"));
-        reg.register_snapshot(make_snap("s2", "Second"));
-        reg.register_snapshot(make_snap("s3", "Third"));
+        reg.register_snapshot_for_session(Some("sess-a"), make_snap("s1", "First"));
+        reg.register_snapshot_for_session(Some("sess-b"), make_snap("s2", "Second"));
+
+        // Touching s1 refreshes LRU recency, so s2 is evicted when s3 arrives.
+        let a_ref = reg
+            .resolve_for_session(Some("sess-a"), "@e1", None)
+            .unwrap();
+        assert_eq!(a_ref.element.name, "First");
+        assert_eq!(a_ref.snapshot_id, "s1");
+
+        reg.register_snapshot_for_session(Some("sess-b"), make_snap("s3", "Third"));
 
         assert_eq!(reg.snapshot_count(), 2);
-        assert!(reg.get_snapshot("s1").is_none());
-        assert!(reg.resolve("@e1", Some("s1")).is_err());
-
-        let latest = reg.resolve("e1", None).unwrap();
-        assert_eq!(latest.element.name, "Third");
-        assert_eq!(latest.snapshot_id, "s3");
-
+        assert!(reg.get_snapshot("s2").is_none());
+        assert!(reg.get_snapshot("s1").is_some());
+        assert_eq!(
+            reg.resolve_for_session(Some("sess-a"), "@e1", None)
+                .unwrap()
+                .element
+                .name,
+            "First"
+        );
+        assert_eq!(
+            reg.resolve_for_session(Some("sess-b"), "e1", None)
+                .unwrap()
+                .element
+                .name,
+            "Third"
+        );
+        // Session with no snapshot registered must not alias another session's snapshot.
         assert!(
-            RefRegistry::verify_fingerprint(&latest.fingerprint, "Third", A11yRole::Button).is_ok()
+            reg.resolve_for_session(Some("sess-c"), "@e1", None)
+                .is_err()
+        );
+
+        let fp = ElementFingerprint {
+            expected_name: "Delete".into(),
+            expected_role: A11yRole::Button,
+            pid: Some(1234),
+        };
+        assert!(
+            RefRegistry::verify_fingerprint_with_pid(&fp, "Delete", A11yRole::Button, Some(1234))
+                .is_ok()
         );
         assert!(
-            RefRegistry::verify_fingerprint(&latest.fingerprint, "Changed", A11yRole::Button)
+            RefRegistry::verify_fingerprint_with_pid(&fp, "Delete", A11yRole::Button, Some(9999))
+                .is_err()
+        );
+        assert!(
+            RefRegistry::verify_fingerprint_with_pid(&fp, "Changed", A11yRole::Button, Some(1234))
                 .is_err()
         );
     }

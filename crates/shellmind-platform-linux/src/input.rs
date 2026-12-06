@@ -45,8 +45,32 @@ impl InputReleaseCallback for X11ReleaseCallback {
     }
 }
 
+/// RAII release callback ensuring held Wayland Portal keys/buttons are released on error,
+/// timeout, or future cancellation/drop.
+struct PortalReleaseCallback {
+    portal: PortalInputManager,
+}
+
+impl InputReleaseCallback for PortalReleaseCallback {
+    fn release_mouse(&self, button: HeldMouseButton) {
+        let evdev = match button {
+            HeldMouseButton::Left => 0x110,
+            HeldMouseButton::Right => 0x111,
+            HeldMouseButton::Middle => 0x112,
+        };
+        self.portal.spawn_best_effort_release_button(evdev);
+    }
+
+    fn release_key(&self, key: &HeldKey) {
+        if let Ok(evdev) = key.0.parse::<i32>() {
+            self.portal.spawn_best_effort_release_key(evdev);
+        }
+    }
+}
+
 /// Pure-Rust Linux hardware input injection:
-/// 1. On Wayland: persistent `org.freedesktop.portal.RemoteDesktop` D-Bus session (with X11 XTest fallback).
+/// 1. On Wayland: persistent `org.freedesktop.portal.RemoteDesktop` D-Bus session (never silently
+///    swallows permission/lock errors by falling back to XWayland XTest).
 /// 2. On X11: pure-Rust `x11rb` XTest with RAII [`InputGuard`] modifier/button release protection.
 pub async fn click(
     session: &LinuxSession,
@@ -65,13 +89,8 @@ pub async fn click(
         ClickKind::Triple => 3,
     };
 
-    // Pure Wayland (or Wayland where RemoteDesktop is active): try Portal first.
-    if session.wayland_display.is_some()
-        && portal_click(session, portal, point, button, repeat, modifiers)
-            .await
-            .is_ok()
-    {
-        return Ok(());
+    if session.wayland_display.is_some() {
+        return portal_click(session, portal, point, button, repeat, modifiers).await;
     }
 
     let display = require_x11_display(session)?;
@@ -123,6 +142,36 @@ pub async fn click(
     .map_err(|e| VisionError::Internal(format!("XTest click task failed: {e}")))?
 }
 
+/// Moves the hardware pointer to `point` (for `act(action="hover")`) without clicking.
+pub async fn move_cursor(
+    session: &LinuxSession,
+    portal: &PortalInputManager,
+    point: LogicalPoint,
+) -> Result<()> {
+    point.validate()?;
+    session.ensure_unlocked().await?;
+
+    if session.wayland_display.is_some() {
+        return portal.move_pointer(session, point).await;
+    }
+
+    let display = require_x11_display(session)?;
+    tokio::task::spawn_blocking(move || {
+        let (conn, screen_num) = x11rb::connect(Some(&display))
+            .map_err(|e| VisionError::Internal(format!("X11 connect failed: {e}")))?;
+        let root = conn.setup().roots[screen_num].root;
+        let x = point.x.round() as i16;
+        let y = point.y.round() as i16;
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)
+            .map_err(|e| VisionError::Internal(format!("XTest move failed: {e}")))?;
+        conn.flush()
+            .map_err(|e| VisionError::Internal(format!("X11 flush failed: {e}")))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| VisionError::Internal(format!("XTest move task failed: {e}")))?
+}
+
 async fn portal_click(
     session: &LinuxSession,
     portal: &PortalInputManager,
@@ -131,8 +180,12 @@ async fn portal_click(
     repeat: u32,
     modifiers: &[Modifier],
 ) -> Result<()> {
+    let guard = InputGuard::new(Arc::new(PortalReleaseCallback {
+        portal: portal.clone(),
+    }));
     portal.move_pointer(session, point).await?;
     let evdev_btn = mouse_button_evdev(button);
+    let held_btn = to_held_button(button);
     let mod_evdev: Vec<i32> = modifiers
         .iter()
         .map(|m| i32::from(modifier_keycode(*m)) - 8)
@@ -143,9 +196,11 @@ async fn portal_click(
         if let Err(e) = portal.keyboard_keycode(session, kc, true).await {
             for &h in held_mods.iter().rev() {
                 let _ = portal.keyboard_keycode(session, h, false).await;
+                guard.track_key_up(&h.to_string());
             }
             return Err(e);
         }
+        guard.track_key_down(kc.to_string());
         held_mods.push(kc);
     }
 
@@ -155,7 +210,11 @@ async fn portal_click(
             click_res = Err(e);
             break;
         }
+        guard.track_mouse_down(held_btn);
         let release_res = portal.pointer_button(session, evdev_btn, false).await;
+        if release_res.is_ok() {
+            guard.track_mouse_up(held_btn);
+        }
         if let Err(e) = release_res {
             click_res = Err(e);
             break;
@@ -163,7 +222,9 @@ async fn portal_click(
     }
 
     for &h in held_mods.iter().rev() {
-        let _ = portal.keyboard_keycode(session, h, false).await;
+        if portal.keyboard_keycode(session, h, false).await.is_ok() {
+            guard.track_key_up(&h.to_string());
+        }
     }
     click_res
 }
@@ -180,15 +241,12 @@ pub async fn drag(
     to.validate()?;
     session.ensure_unlocked().await?;
 
-    let steps = (duration_ms / 16).clamp(4, 60);
-    let step_delay = Duration::from_millis((duration_ms / steps).max(4));
+    let clamped_ms = duration_ms.min(10_000);
+    let steps = (clamped_ms / 16).clamp(4, 60);
+    let step_delay = Duration::from_millis((clamped_ms / steps).max(4));
 
-    if session.wayland_display.is_some()
-        && portal_drag(session, portal, from, to, button, steps, step_delay)
-            .await
-            .is_ok()
-    {
-        return Ok(());
+    if session.wayland_display.is_some() {
+        return portal_drag(session, portal, from, to, button, steps, step_delay).await;
     }
 
     let display = require_x11_display(session)?;
@@ -222,7 +280,7 @@ pub async fn drag(
             let t = (i as f64) / (steps as f64);
             let cx = from.x + (to.x - from.x) * t;
             let cy = from.y + (to.y - from.y) * t;
-            let _ = conn.xtest_fake_input(
+            conn.xtest_fake_input(
                 MOTION_NOTIFY_EVENT,
                 0,
                 0,
@@ -230,14 +288,17 @@ pub async fn drag(
                 cx.round() as i16,
                 cy.round() as i16,
                 0,
-            );
+            )
+            .map_err(|e| VisionError::Internal(format!("XTest drag motion failed: {e}")))?;
             let _ = conn.flush();
             std::thread::sleep(step_delay);
         }
 
-        let _ = conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn_code, 0, root, 0, 0, 0);
+        conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn_code, 0, root, 0, 0, 0)
+            .map_err(|e| VisionError::Internal(format!("XTest drag release failed: {e}")))?;
         guard.track_mouse_up(held_btn);
-        let _ = conn.flush();
+        conn.flush()
+            .map_err(|e| VisionError::Internal(format!("X11 flush failed: {e}")))?;
         Ok(())
     })
     .await
@@ -253,9 +314,14 @@ async fn portal_drag(
     steps: u64,
     step_delay: Duration,
 ) -> Result<()> {
+    let guard = InputGuard::new(Arc::new(PortalReleaseCallback {
+        portal: portal.clone(),
+    }));
     let evdev_btn = mouse_button_evdev(button);
+    let held_btn = to_held_button(button);
     portal.move_pointer(session, from).await?;
     portal.pointer_button(session, evdev_btn, true).await?;
+    guard.track_mouse_down(held_btn);
 
     let mut res = Ok(());
     for i in 1..=steps {
@@ -268,7 +334,13 @@ async fn portal_drag(
         tokio::time::sleep(step_delay).await;
     }
 
-    let _ = portal.pointer_button(session, evdev_btn, false).await;
+    if portal
+        .pointer_button(session, evdev_btn, false)
+        .await
+        .is_ok()
+    {
+        guard.track_mouse_up(held_btn);
+    }
     res
 }
 
@@ -282,19 +354,17 @@ pub async fn scroll(
     point.validate()?;
     session.ensure_unlocked().await?;
 
-    if session.wayland_display.is_some() && portal.move_pointer(session, point).await.is_ok() {
+    if session.wayland_display.is_some() {
+        portal.move_pointer(session, point).await?;
         let vy = delta_y.round().clamp(-30.0, 30.0) as i32;
         let hx = delta_x.round().clamp(-30.0, 30.0) as i32;
-        let mut ok = true;
-        if vy != 0 && portal.pointer_axis_discrete(session, 0, vy).await.is_err() {
-            ok = false;
+        if vy != 0 {
+            portal.pointer_axis_discrete(session, 0, vy).await?;
         }
-        if hx != 0 && portal.pointer_axis_discrete(session, 1, hx).await.is_err() {
-            ok = false;
+        if hx != 0 {
+            portal.pointer_axis_discrete(session, 1, hx).await?;
         }
-        if ok {
-            return Ok(());
-        }
+        return Ok(());
     }
 
     let display = require_x11_display(session)?;
@@ -318,15 +388,19 @@ pub async fn scroll(
         let v_steps = delta_y.abs().round().min(30.0) as u32;
         let v_btn = if delta_y >= 0.0 { 5_u8 } else { 4_u8 };
         for _ in 0..v_steps {
-            let _ = conn.xtest_fake_input(BUTTON_PRESS_EVENT, v_btn, 0, root, 0, 0, 0);
-            let _ = conn.xtest_fake_input(BUTTON_RELEASE_EVENT, v_btn, 0, root, 0, 0, 0);
+            conn.xtest_fake_input(BUTTON_PRESS_EVENT, v_btn, 0, root, 0, 0, 0)
+                .map_err(|e| VisionError::Internal(format!("XTest scroll failed: {e}")))?;
+            conn.xtest_fake_input(BUTTON_RELEASE_EVENT, v_btn, 0, root, 0, 0, 0)
+                .map_err(|e| VisionError::Internal(format!("XTest scroll failed: {e}")))?;
         }
 
         let h_steps = delta_x.abs().round().min(30.0) as u32;
         let h_btn = if delta_x >= 0.0 { 7_u8 } else { 6_u8 };
         for _ in 0..h_steps {
-            let _ = conn.xtest_fake_input(BUTTON_PRESS_EVENT, h_btn, 0, root, 0, 0, 0);
-            let _ = conn.xtest_fake_input(BUTTON_RELEASE_EVENT, h_btn, 0, root, 0, 0, 0);
+            conn.xtest_fake_input(BUTTON_PRESS_EVENT, h_btn, 0, root, 0, 0, 0)
+                .map_err(|e| VisionError::Internal(format!("XTest scroll failed: {e}")))?;
+            conn.xtest_fake_input(BUTTON_RELEASE_EVENT, h_btn, 0, root, 0, 0, 0)
+                .map_err(|e| VisionError::Internal(format!("XTest scroll failed: {e}")))?;
         }
 
         conn.flush()
@@ -335,6 +409,27 @@ pub async fn scroll(
     })
     .await
     .map_err(|e| VisionError::Internal(format!("XTest scroll task failed: {e}")))?
+}
+
+fn is_terminal_app_id(app_id: &str) -> bool {
+    let lc = app_id.to_ascii_lowercase();
+    [
+        "terminal",
+        "gnome-terminal",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "foot",
+        "konsole",
+        "tilix",
+        "terminator",
+        "xterm",
+        "urxvt",
+        "ghostty",
+        "ptyxis",
+    ]
+    .iter()
+    .any(|t| lc.contains(t))
 }
 
 pub async fn type_text(
@@ -346,17 +441,41 @@ pub async fn type_text(
     if text.is_empty() {
         return Ok(());
     }
-    // Safe clipboard-paste path preserves 100% lossless Unicode (Bengali/CJK/Emoji)
-    // and restores previous clipboard contents afterwards.
-    let prev = crate::clipboard::read_text(64 * 1024).ok();
-    crate::clipboard::write_text(text)?;
+    // Safe clipboard-paste path preserves 100% lossless Unicode (Bengali/CJK/Emoji) via a
+    // process-lifetime clipboard handle, avoids clobbering non-text clipboard contents, and
+    // waits for async target paste completion before restoring prior plain-text clipboard data.
+    let prev = tokio::task::spawn_blocking(|| crate::clipboard::read_text_opt(256 * 1024))
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .flatten();
+
+    let owned = text.to_string();
+    tokio::task::spawn_blocking(move || crate::clipboard::write_text(&owned))
+        .await
+        .map_err(|e| VisionError::Internal(format!("clipboard write join failed: {e}")))??;
+
+    // Terminal emulators bind paste to Ctrl+Shift+V rather than Ctrl+V.
+    let use_shift = crate::wm::focused_window(session)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|w| is_terminal_app_id(&w.app_id));
+
     let chord = KeyChord {
-        modifiers: vec![Modifier::Ctrl],
+        modifiers: if use_shift {
+            vec![Modifier::Ctrl, Modifier::Shift]
+        } else {
+            vec![Modifier::Ctrl]
+        },
         key: "v".into(),
     };
     let res = press_key(session, portal, &chord).await;
+
     if let Some(old) = prev {
-        let _ = crate::clipboard::write_text(&old);
+        // Give Wayland/Electron/GTK apps time to finish reading the selection before restoring.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&old)).await;
     }
     res
 }
@@ -376,12 +495,8 @@ pub async fn press_key(
         .map(|m| modifier_keycode(*m))
         .collect();
 
-    if session.wayland_display.is_some()
-        && portal_press_key(session, portal, &mod_codes, key_code)
-            .await
-            .is_ok()
-    {
-        return Ok(());
+    if session.wayland_display.is_some() {
+        return portal_press_key(session, portal, &mod_codes, key_code).await;
     }
 
     let display = require_x11_display(session)?;
@@ -394,15 +509,21 @@ pub async fn press_key(
         let root = conn.setup().roots[screen_num].root;
 
         for &mc in &mod_codes {
-            let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, mc, 0, root, 0, 0, 0);
+            conn.xtest_fake_input(KEY_PRESS_EVENT, mc, 0, root, 0, 0, 0)
+                .map_err(|e| VisionError::Internal(format!("XTest modifier press failed: {e}")))?;
             guard.track_key_down(mc.to_string());
         }
-        let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, key_code, 0, root, 0, 0, 0);
+        conn.xtest_fake_input(KEY_PRESS_EVENT, key_code, 0, root, 0, 0, 0)
+            .map_err(|e| VisionError::Internal(format!("XTest key press failed: {e}")))?;
         guard.track_key_down(key_code.to_string());
-        let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, key_code, 0, root, 0, 0, 0);
+        conn.xtest_fake_input(KEY_RELEASE_EVENT, key_code, 0, root, 0, 0, 0)
+            .map_err(|e| VisionError::Internal(format!("XTest key release failed: {e}")))?;
         guard.track_key_up(&key_code.to_string());
         for &mc in mod_codes.iter().rev() {
-            let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, mc, 0, root, 0, 0, 0);
+            conn.xtest_fake_input(KEY_RELEASE_EVENT, mc, 0, root, 0, 0, 0)
+                .map_err(|e| {
+                    VisionError::Internal(format!("XTest modifier release failed: {e}"))
+                })?;
             guard.track_key_up(&mc.to_string());
         }
         conn.flush()
@@ -419,28 +540,43 @@ async fn portal_press_key(
     x11_mod_codes: &[u8],
     x11_key_code: u8,
 ) -> Result<()> {
+    let guard = InputGuard::new(Arc::new(PortalReleaseCallback {
+        portal: portal.clone(),
+    }));
     let mut held = Vec::new();
     for &mc in x11_mod_codes {
         let evdev = i32::from(mc) - 8;
         if let Err(e) = portal.keyboard_keycode(session, evdev, true).await {
             for &h in held.iter().rev() {
-                let _ = portal.keyboard_keycode(session, h, false).await;
+                if portal.keyboard_keycode(session, h, false).await.is_ok() {
+                    guard.track_key_up(&h.to_string());
+                }
             }
             return Err(e);
         }
+        guard.track_key_down(evdev.to_string());
         held.push(evdev);
     }
 
     let key_evdev = i32::from(x11_key_code) - 8;
     let press_res = portal.keyboard_keycode(session, key_evdev, true).await;
+    if press_res.is_ok() {
+        guard.track_key_down(key_evdev.to_string());
+    }
     let rel_res = if press_res.is_ok() {
-        portal.keyboard_keycode(session, key_evdev, false).await
+        let r = portal.keyboard_keycode(session, key_evdev, false).await;
+        if r.is_ok() {
+            guard.track_key_up(&key_evdev.to_string());
+        }
+        r
     } else {
         Ok(())
     };
 
     for &h in held.iter().rev() {
-        let _ = portal.keyboard_keycode(session, h, false).await;
+        if portal.keyboard_keycode(session, h, false).await.is_ok() {
+            guard.track_key_up(&h.to_string());
+        }
     }
 
     press_res.and(rel_res)

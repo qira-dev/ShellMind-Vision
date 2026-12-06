@@ -45,13 +45,19 @@ pub async fn capture_frame(session: &LinuxSession, target: CaptureTarget) -> Res
     }
 
     // Wayland (or X11 portal fallback): XDG Desktop Portal Screenshot over pure-Rust zbus.
+    // On Wayland, never silently fall back to XWayland GetImage (which hides PermissionDeniedScreenRecording
+    // and returns black/empty frames for native Wayland windows).
+    if session.wayland_display.is_some() {
+        return capture_via_xdg_portal(session, desktop_bounds, target_region, dpi_scale).await;
+    }
+
     let portal_err =
         match capture_via_xdg_portal(session, desktop_bounds, target_region, dpi_scale).await {
             Ok(frame) => return Ok(frame),
             Err(err) => err,
         };
 
-    // Final fallback: X11 GetImage if XWayland/X11 is reachable.
+    // Pure-X11 final fallback if portal failed on X11.
     if let Some(display) = session.x11_display.clone() {
         let reg = target_region;
         let res = tokio::task::spawn_blocking(move || capture_x11_region(&display, reg, dpi_scale))
@@ -146,7 +152,7 @@ async fn capture_via_xdg_portal(
         format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}");
 
     let match_rule = format!(
-        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected_req_path}'"
+        "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response',path='{expected_req_path}'"
     );
     conn.call_method(
         Some("org.freedesktop.DBus"),
@@ -165,76 +171,79 @@ async fn capture_via_xdg_portal(
     options.insert("modal", Value::from(false));
     options.insert("interactive", Value::from(false));
 
-    let reply = tokio::time::timeout(
-        Duration::from_secs(5),
-        conn.call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.portal.Screenshot"),
-            "Screenshot",
-            &("", options),
-        ),
-    )
-    .await
-    .map_err(|_| VisionError::Timeout("XDG Portal Screenshot call timed out".into()))?
-    .map_err(|e| VisionError::PermissionDeniedScreenRecording {
-        message: format!("XDG Desktop Portal Screenshot call failed: {e}"),
-        hint: Some(
-            "Ensure xdg-desktop-portal and compositor portal backend (e.g. xdg-desktop-portal-gnome/kde/hyprland) are running."
-                .into(),
-        ),
-    })?;
+    let uri_res = async {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Screenshot"),
+                "Screenshot",
+                &("", options),
+            ),
+        )
+        .await
+        .map_err(|_| VisionError::Timeout("XDG Portal Screenshot call timed out".into()))?
+        .map_err(|e| VisionError::PermissionDeniedScreenRecording {
+            message: format!("XDG Desktop Portal Screenshot call failed: {e}"),
+            hint: Some(
+                "Ensure xdg-desktop-portal and compositor portal backend (e.g. xdg-desktop-portal-gnome/kde/hyprland) are running."
+                    .into(),
+            ),
+        })?;
 
-    let actual_req_path: OwnedObjectPath = reply.body().deserialize().map_err(|e| {
-        VisionError::Internal(format!("portal Screenshot handle decode failed: {e}"))
-    })?;
-    let actual_path_str = actual_req_path.as_str().to_string();
+        let actual_req_path: OwnedObjectPath = reply.body().deserialize().map_err(|e| {
+            VisionError::Internal(format!("portal Screenshot handle decode failed: {e}"))
+        })?;
+        let actual_path_str = actual_req_path.as_str().to_string();
 
-    let uri_opt = tokio::time::timeout(Duration::from_secs(12), async {
-        while let Some(msg_res) = stream.next().await {
-            let Ok(msg) = msg_res else {
-                continue;
-            };
-            let header = msg.header();
-            let is_match = header
-                .path()
-                .is_some_and(|p| p.as_str() == actual_path_str || p.as_str() == expected_req_path)
-                && header
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while let Some(msg_res) = stream.next().await {
+                let Ok(msg) = msg_res else {
+                    continue;
+                };
+                let header = msg.header();
+                let is_match = header.path().is_some_and(|p| {
+                    p.as_str() == actual_path_str || p.as_str() == expected_req_path
+                }) && header
                     .interface()
                     .is_some_and(|i| i.as_str() == "org.freedesktop.portal.Request")
-                && header.member().is_some_and(|m| m.as_str() == "Response");
-            if !is_match {
-                continue;
+                    && header.member().is_some_and(|m| m.as_str() == "Response");
+                if !is_match {
+                    continue;
+                }
+                let (code, results): (u32, HashMap<String, OwnedValue>) =
+                    msg.body().deserialize().map_err(|e| {
+                        VisionError::Internal(format!("portal Response decode failed: {e}"))
+                    })?;
+                if code != 0 {
+                    return Err(VisionError::PermissionDeniedScreenRecording {
+                        message: format!("XDG Portal Screenshot denied or cancelled (code={code})"),
+                        hint: Some(
+                            "Approve the desktop screenshot permission prompt on Wayland.".into(),
+                        ),
+                    });
+                }
+                let uri = results
+                    .get("uri")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .ok_or_else(|| {
+                        VisionError::Internal("portal Screenshot response missing 'uri'".into())
+                    })?;
+                return Ok(uri);
             }
-            let (code, results): (u32, HashMap<String, OwnedValue>) =
-                msg.body().deserialize().map_err(|e| {
-                    VisionError::Internal(format!("portal Response decode failed: {e}"))
-                })?;
-            if code != 0 {
-                return Err(VisionError::PermissionDeniedScreenRecording {
-                    message: format!("XDG Portal Screenshot denied or cancelled (code={code})"),
-                    hint: Some(
-                        "Approve the desktop screenshot permission prompt on Wayland.".into(),
-                    ),
-                });
-            }
-            let uri = results
-                .get("uri")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .ok_or_else(|| {
-                    VisionError::Internal("portal Screenshot response missing 'uri'".into())
-                })?;
-            return Ok(uri);
-        }
-        Err(VisionError::Internal(
-            "D-Bus stream closed before portal Screenshot Response arrived".into(),
-        ))
-    })
-    .await
-    .map_err(|_| {
-        VisionError::Timeout("timed out waiting for XDG Portal Screenshot response".into())
-    })?;
+            Err(VisionError::Internal(
+                "D-Bus stream closed before portal Screenshot Response arrived".into(),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            VisionError::Timeout("timed out waiting for XDG Portal Screenshot response".into())
+        })?
+    }
+    .await;
 
+    // Always clean up D-Bus match rule on every path (success, timeout, or error).
     let _ = conn
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -245,7 +254,7 @@ async fn capture_via_xdg_portal(
         )
         .await;
 
-    let uri = uri_opt?;
+    let uri = uri_res?;
     let file_path = file_uri_to_path(&uri)?;
 
     // Read PNG into RAM and IMMEDIATELY unlink the portal temp file (zero disk residue).
@@ -373,11 +382,33 @@ fn capture_x11_region(display: &str, region: LogicalRect, dpi_scale: f64) -> Res
         .map_err(|e| VisionError::Internal(format!("X11 connect({display}) failed: {e}")))?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
+    let root_rect = LogicalRect::new(
+        0.0,
+        0.0,
+        f64::from(screen.width_in_pixels),
+        f64::from(screen.height_in_pixels),
+    );
 
-    let x = region.x.round().max(0.0) as i16;
-    let y = region.y.round().max(0.0) as i16;
-    let w = (region.width.round() as u32).clamp(1, u32::from(screen.width_in_pixels)) as u16;
-    let h = (region.height.round() as u32).clamp(1, u32::from(screen.height_in_pixels)) as u16;
+    // Intersect target region with X11 root bounds so partially off-screen or negative-origin
+    // windows capture their exact visible area without failing with X11 `BadMatch`.
+    let visible = region.intersection(root_rect).ok_or_else(|| {
+        VisionError::InvalidCoordinates(format!(
+            "requested X11 capture region ({:.0},{:.0} {}x{}) lies completely outside root {}x{}",
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+            screen.width_in_pixels,
+            screen.height_in_pixels
+        ))
+    })?;
+
+    let x = visible.x.floor().max(0.0) as i16;
+    let y = visible.y.floor().max(0.0) as i16;
+    let max_w = screen.width_in_pixels.saturating_sub(x as u16).max(1);
+    let max_h = screen.height_in_pixels.saturating_sub(y as u16).max(1);
+    let w = (visible.width.ceil() as u32).clamp(1, u32::from(max_w)) as u16;
+    let h = (visible.height.ceil() as u32).clamp(1, u32::from(max_h)) as u16;
 
     let reply = conn
         .get_image(XImageFormat::Z_PIXMAP, root, x, y, w, h, u32::MAX)

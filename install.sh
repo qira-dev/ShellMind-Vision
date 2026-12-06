@@ -51,10 +51,15 @@ curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "Verifying SHA-256 checksum..."
+SUM_LINE="$(awk -v target="${ARCHIVE}" '$2 == target || $2 == "*" target { print; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+if [ -z "$SUM_LINE" ]; then
+  echo "ERROR: checksum entry for '${ARCHIVE}' not found in SHA256SUMS.txt" >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -)
+  (cd "$TMP_DIR" && printf '%s\n' "$SUM_LINE" | sha256sum -c -)
 else
-  (cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS.txt | shasum -a 256 -c -)
+  (cd "$TMP_DIR" && printf '%s\n' "$SUM_LINE" | shasum -a 256 -c -)
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -64,10 +69,23 @@ chmod +x "${INSTALL_DIR}/shellmind-vision"
 BIN="${INSTALL_DIR}/shellmind-vision"
 echo "Installed shellmind-vision to ${BIN}"
 
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo ""
+    echo "NOTE: ${INSTALL_DIR} is not currently on your PATH. Add it with:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
+
 # Pre-warm default English OCR model on Linux (macOS uses Apple Vision natively for English).
 if [ "$OS" = "Linux" ]; then
   echo "Provisioning default English (eng) OCR model..."
   "$BIN" lang add eng >/dev/null 2>&1 || true
+  if ! command -v tesseract >/dev/null 2>&1; then
+    echo "NOTE: 'tesseract' binary not found on PATH. For 124-language OCR on Linux, install it:"
+    echo "  sudo apt install tesseract-ocr   # or dnf/pacman equivalent (or run 'shellmind-vision engine install')"
+  fi
 fi
 
 # Start singleton daemon and print live diagnostics.
@@ -76,6 +94,6 @@ fi
 
 echo ""
 echo "Next step — install MCP + Skills + Rules into your AI coding host:"
-echo "  shellmind-vision install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
-echo "Add any secondary OCR language on demand (124+ supported):"
-echo "  shellmind-vision lang add ben   # Bengali (auto-activates ben+eng)"
+echo "  ${BIN} install-plugin --target antigravity   # or claude | cursor | windsurf | zed | codex | all"
+echo "Add any secondary OCR language on demand (124 catalog models supported):"
+echo "  ${BIN} lang add ben   # Bengali (auto-activates ben+eng)"

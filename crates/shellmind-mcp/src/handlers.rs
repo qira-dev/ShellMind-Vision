@@ -8,17 +8,19 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shellmind_core::{
-    AppPaths, CacheKey, CaptureTransform, CapturedFrame, ElementFingerprint, FileOcrCache,
-    FrameCache, IdSpace, LogicalPoint, NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result,
-    SafetyPolicy, UiSnapshot, VisionError, compute_ui_diff, sha256_hex,
+    AppPaths, CacheKey, CaptureTransform, CapturedFrame, CheckStatus, CompactFormat, DoctorCheck,
+    ElementFingerprint, FileOcrCache, FrameCache, IdSpace, LogicalPoint, MAX_IMAGE_BYTES,
+    NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result, SafetyPolicy, UiSnapshot,
+    VisionError, WindowInfo, compute_ui_diff, sha256_hex,
 };
 use shellmind_platform::{
-    A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, KeyChord, MouseButton, PlatformBackend,
+    A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, KeyChord, Modifier, MouseButton,
+    PlatformBackend,
 };
 use shellmind_vision::{
     OcrRouter, detect_visual_boxes, encode_rgba, ensure_languages_with_state, find_text_in_blocks,
-    frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file, render_som_overlay_png,
-    resolve_effective_languages,
+    frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file, probe_tesseract_binary,
+    render_som_overlay_png, resolve_effective_languages,
 };
 use uuid::Uuid;
 
@@ -29,6 +31,17 @@ use crate::schemas::{
     MoveWindowArgs, ObserveUiArgs, PressKeyArgs, QueryUiArgs, ResizeWindowArgs,
     ScreenshotAndOcrArgs, ScreenshotArgs, ScrollArgs, TypeTextArgs, WaitForArgs, WindowIdArgs,
 };
+
+/// Upper bound on `wait_for` timeout (5 minutes).
+const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
+/// Upper bound on `drag` duration (10 seconds).
+const MAX_DRAG_DURATION_MS: u64 = 10_000;
+/// Upper bound on `launch_app` wait timeout (60 seconds).
+const MAX_LAUNCH_TIMEOUT_MS: u64 = 60_000;
+/// Maximum steps allowed in a single `batch_actions` call.
+const MAX_BATCH_STEPS: usize = 64;
+/// Maximum files allowed in a single `inspect_image_ocr` batch call.
+const MAX_INSPECT_FILES: usize = 64;
 
 /// Shared runtime state connecting MCP JSON-RPC calls to the native `PlatformBackend`,
 /// `@eN` `RefRegistry`, `SafetyPolicy`, `OcrRouter`, and bounded caches.
@@ -41,6 +54,7 @@ pub struct McpRuntime {
     pub ocr_router: OcrRouter,
     pub paths: AppPaths,
     pub binary_sha256: String,
+    pub runtime_mode: String,
 }
 
 impl fmt::Debug for McpRuntime {
@@ -49,6 +63,7 @@ impl fmt::Debug for McpRuntime {
             .field("policy", &self.policy)
             .field("paths", &self.paths)
             .field("binary_sha256", &self.binary_sha256)
+            .field("runtime_mode", &self.runtime_mode)
             .finish_non_exhaustive()
     }
 }
@@ -61,6 +76,11 @@ impl McpRuntime {
         binary_sha256: String,
     ) -> Self {
         let ocr_router = OcrRouter::new(paths.clone());
+        let runtime_mode = if backend.capabilities().os == "mock" {
+            "mock".to_string()
+        } else {
+            "native".to_string()
+        };
         Self {
             backend,
             refs: RefRegistry::default(),
@@ -70,10 +90,19 @@ impl McpRuntime {
             ocr_router,
             paths,
             binary_sha256,
+            runtime_mode,
         }
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<Value> {
+        self.read_resource_in_session(None, uri).await
+    }
+
+    pub async fn read_resource_in_session(
+        &self,
+        session_id: Option<&str>,
+        uri: &str,
+    ) -> Result<Value> {
         match uri {
             "vision://monitors" => {
                 let monitors = self.backend.monitors().list_monitors().await?;
@@ -88,12 +117,47 @@ impl McpRuntime {
                 Ok(serde_json::to_value(focused).unwrap_or(Value::Null))
             }
             "vision://snapshot/latest" => {
-                let latest = self.refs.latest_snapshot();
-                Ok(serde_json::to_value(latest).unwrap_or(Value::Null))
+                let Some(latest) = self.refs.latest_snapshot_for_session(session_id) else {
+                    return Ok(Value::Null);
+                };
+                // Enforce compact output budget instead of dumping unbounded raw OCR arrays.
+                let compact = latest.to_compact(
+                    CompactFormat::Yaml,
+                    self.policy.max_nodes,
+                    self.policy.max_output_bytes,
+                );
+                Ok(json!({
+                    "snapshot_id": latest.snapshot_id,
+                    "captured_at": latest.captured_at,
+                    "window": latest.window,
+                    "element_count": latest.elements.len(),
+                    "truncated": latest.truncated,
+                    "timed_out": latest.timed_out,
+                    "compact": compact
+                }))
             }
             "vision://capabilities" => {
                 let caps = self.backend.capabilities();
-                Ok(serde_json::to_value(caps).unwrap_or(Value::Null))
+                let onnx = self.ocr_router.onnx_status();
+                let active_languages = resolve_effective_languages(
+                    &self.paths.models_dir(),
+                    &self.paths.state_dir,
+                    &[],
+                );
+                let tess = tokio::task::spawn_blocking(probe_tesseract_binary)
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok);
+                Ok(json!({
+                    "platform": caps,
+                    "runtime_mode": self.runtime_mode,
+                    "ocr": {
+                        "active_languages": active_languages,
+                        "onnx": onnx,
+                        "tesseract_available": tess.is_some(),
+                        "tesseract_version": tess
+                    }
+                }))
             }
             other => Err(VisionError::NotFound(format!(
                 "unknown resource URI: {other}"
@@ -102,6 +166,15 @@ impl McpRuntime {
     }
 
     pub async fn call_tool(&self, name: &str, args: Value) -> Result<Value> {
+        self.call_tool_in_session(None, name, args).await
+    }
+
+    pub async fn call_tool_in_session(
+        &self,
+        session_id: Option<&str>,
+        name: &str,
+        args: Value,
+    ) -> Result<Value> {
         let canonical = match name {
             "deep_atspi_tree" => "deep_a11y_tree",
             "atspi_invoke_node" => "a11y_invoke_node",
@@ -110,14 +183,14 @@ impl McpRuntime {
 
         match canonical {
             // Category A
-            "observe_ui" => self.handle_observe_ui(parse(args)?).await,
-            "query_ui" => self.handle_query_ui(parse(args)?).await,
-            "wait_for" => self.handle_wait_for(parse(args)?).await,
-            "get_ui_diff" => self.handle_get_ui_diff(&parse(args)?),
+            "observe_ui" => self.handle_observe_ui(session_id, parse(args)?).await,
+            "query_ui" => self.handle_query_ui(session_id, parse(args)?).await,
+            "wait_for" => self.handle_wait_for(session_id, parse(args)?).await,
+            "get_ui_diff" => self.handle_get_ui_diff(session_id, &parse(args)?),
             // Category B
-            "act" => self.handle_act(parse(args)?).await,
-            "fill" => self.handle_fill(parse(args)?).await,
-            "batch_actions" => self.handle_batch_actions(parse(args)?).await,
+            "act" => self.handle_act(session_id, parse(args)?).await,
+            "fill" => self.handle_fill(session_id, parse(args)?).await,
+            "batch_actions" => self.handle_batch_actions(session_id, parse(args)?).await,
             // Category C
             "screenshot_and_ocr" => self.handle_screenshot_and_ocr(parse(args)?).await,
             "inspect_image_ocr" => self.handle_inspect_image_ocr(parse(args)?).await,
@@ -149,22 +222,33 @@ impl McpRuntime {
             "launch_app" => {
                 let a: LaunchAppArgs = parse(args)?;
                 self.policy.check_app_allowed(&a.app_id, &a.app_id)?;
+                if let Ok(apps) = self.backend.launcher().list_apps().await
+                    && let Some(app) = apps.iter().find(|app| {
+                        app.app_id.eq_ignore_ascii_case(&a.app_id)
+                            || app.name.eq_ignore_ascii_case(&a.app_id)
+                    })
+                {
+                    self.policy.check_app_allowed(&app.app_id, &app.name)?;
+                }
+                let timeout_ms = a.timeout_ms.clamp(250, MAX_LAUNCH_TIMEOUT_MS);
                 let window = self
                     .backend
                     .launcher()
-                    .launch_app(&a.app_id, a.timeout_ms)
+                    .launch_app(&a.app_id, timeout_ms)
                     .await?;
+                self.policy
+                    .check_app_allowed(&window.app_id, &window.title)?;
                 Ok(json!({ "ok": true, "window": window }))
             }
             "activate_window" => {
                 let a: WindowIdArgs = parse(args)?;
-                self.check_window_policy(&a.window_id).await?;
+                self.authorize_window(Some(&a.window_id), false).await?;
                 self.backend.windows().activate_window(&a.window_id).await?;
                 Ok(json!({ "ok": true, "window_id": a.window_id }))
             }
             "move_window" => {
                 let a: MoveWindowArgs = parse(args)?;
-                self.check_window_policy(&a.window_id).await?;
+                self.authorize_window(Some(&a.window_id), false).await?;
                 self.backend
                     .windows()
                     .move_window(&a.window_id, a.x, a.y)
@@ -173,7 +257,7 @@ impl McpRuntime {
             }
             "resize_window" => {
                 let a: ResizeWindowArgs = parse(args)?;
-                self.check_window_policy(&a.window_id).await?;
+                self.authorize_window(Some(&a.window_id), false).await?;
                 self.backend
                     .windows()
                     .resize_window(&a.window_id, a.width, a.height)
@@ -184,40 +268,47 @@ impl McpRuntime {
             }
             "close_window" => {
                 let a: WindowIdArgs = parse(args)?;
-                self.check_window_policy(&a.window_id).await?;
+                self.authorize_window(Some(&a.window_id), false).await?;
                 self.backend.windows().close_window(&a.window_id).await?;
                 Ok(json!({ "ok": true, "window_id": a.window_id }))
             }
             // Category E
-            "click" => self.handle_click(parse(args)?).await,
+            "click" => self.handle_click(session_id, parse(args)?).await,
             "drag" => {
                 let a: DragArgs = parse(args)?;
+                let from = LogicalPoint::new(a.from_x, a.from_y);
+                let to = LogicalPoint::new(a.to_x, a.to_y);
+                from.validate()?;
+                to.validate()?;
+                self.authorize_point(from).await?;
+                self.authorize_point(to).await?;
+                let duration_ms = a.duration_ms.min(MAX_DRAG_DURATION_MS);
                 self.backend
                     .input()
-                    .drag(
-                        LogicalPoint::new(a.from_x, a.from_y),
-                        LogicalPoint::new(a.to_x, a.to_y),
-                        a.button,
-                        a.duration_ms,
-                    )
+                    .drag(from, to, a.button, duration_ms)
                     .await?;
                 Ok(json!({ "ok": true }))
             }
             "scroll" => {
                 let a: ScrollArgs = parse(args)?;
+                let pt = LogicalPoint::new(a.x, a.y);
+                pt.validate()?;
+                self.authorize_point(pt).await?;
                 self.backend
                     .input()
-                    .scroll(LogicalPoint::new(a.x, a.y), a.delta_x, a.delta_y)
+                    .scroll(pt, a.delta_x, a.delta_y)
                     .await?;
                 Ok(json!({ "ok": true }))
             }
             "type_text" => {
                 let a: TypeTextArgs = parse(args)?;
+                self.authorize_focused().await?;
                 self.backend.input().type_text(&a.text).await?;
                 Ok(json!({ "ok": true, "chars": a.text.chars().count() }))
             }
             "press_key" => {
                 let a: PressKeyArgs = parse(args)?;
+                self.authorize_focused().await?;
                 let chord = KeyChord {
                     modifiers: a.modifiers,
                     key: a.key,
@@ -242,15 +333,16 @@ impl McpRuntime {
             }
             "deep_a11y_tree" => {
                 let a: DeepA11yTreeArgs = parse(args)?;
+                self.authorize_window(a.window_id.as_deref(), false).await?;
                 let mut opts = A11yWalkOptions::default();
                 if let Some(d) = a.max_depth {
-                    opts.max_depth = d;
+                    opts.max_depth = d.clamp(1, 64);
                 }
                 if let Some(n) = a.max_nodes {
-                    opts.max_nodes = n;
+                    opts.max_nodes = n.clamp(1, 100_000);
                 }
                 if let Some(ms) = a.deadline_ms {
-                    opts.deadline_ms = ms;
+                    opts.deadline_ms = ms.clamp(100, 30_000);
                 }
                 let mut res = self
                     .backend
@@ -268,8 +360,10 @@ impl McpRuntime {
             }
             "a11y_invoke_node" => {
                 let a: A11yInvokeNodeArgs = parse(args)?;
+                self.authorize_pid(a.pid).await?;
+                let id_space = infer_id_space(&a.handle_id);
                 let handle = NativeHandle {
-                    id_space: IdSpace::NativeWm,
+                    id_space,
                     handle_id: a.handle_id,
                     pid: a.pid,
                     supported_actions: vec![],
@@ -287,44 +381,190 @@ impl McpRuntime {
                 Ok(json!({ "ok": true }))
             }
             // Category G
-            "doctor" => {
-                let report = self.backend.doctor().await;
-                Ok(serde_json::to_value(report).unwrap_or(Value::Null))
-            }
+            "doctor" => self.handle_doctor().await,
             unknown => Err(VisionError::InvalidInput(format!(
                 "unknown tool: {unknown}"
             ))),
         }
     }
 
-    async fn check_window_policy(&self, window_id: &str) -> Result<()> {
-        let windows = self.backend.windows().list_windows().await?;
-        if let Some(win) = windows.iter().find(|w| w.window_id == window_id) {
+    async fn handle_doctor(&self) -> Result<Value> {
+        let mut report = self.backend.doctor().await;
+        let caps = self.backend.capabilities();
+        let onnx = self.ocr_router.onnx_status();
+        let tess_res = tokio::task::spawn_blocking(probe_tesseract_binary)
+            .await
+            .unwrap_or_else(|e| Err(format!("tesseract probe join failed: {e}")));
+
+        report.checks.push(DoctorCheck {
+            name: "ocr_tier2_onnx".into(),
+            status: if onnx.ready {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if onnx.ready {
+                format!(
+                    "ONNX PP-OCR ready (runtime={})",
+                    onnx.runtime_path.as_deref().unwrap_or("discovered")
+                )
+            } else {
+                format!(
+                    "ONNX PP-OCR optional Tier-2 not installed (runtime={}, det={}, rec={}, keys={})",
+                    onnx.runtime_installed,
+                    onnx.det_model_present,
+                    onnx.rec_model_present,
+                    onnx.keys_present
+                )
+            },
+            remediation: (!onnx.ready).then(|| {
+                "Optional: run `shellmind-vision engine install onnx` to provision Tier-2 ONNX models"
+                    .into()
+            }),
+        });
+
+        let needs_tesseract_for_basic_ocr = !caps.native_ocr && !onnx.ready;
+        match tess_res {
+            Ok(banner) => {
+                report.checks.push(DoctorCheck {
+                    name: "ocr_tier3_tesseract".into(),
+                    status: CheckStatus::Ok,
+                    detail: banner,
+                    remediation: None,
+                });
+            }
+            Err(err) => {
+                report.checks.push(DoctorCheck {
+                    name: "ocr_tier3_tesseract".into(),
+                    status: CheckStatus::Warn,
+                    detail: err,
+                    remediation: Some(if needs_tesseract_for_basic_ocr {
+                        tesseract_install_hint()
+                    } else {
+                        format!(
+                            "Optional for 124-language fallback beyond native OCR: {}",
+                            tesseract_install_hint()
+                        )
+                    }),
+                });
+            }
+        }
+
+        Ok(serde_json::to_value(report).unwrap_or(Value::Null))
+    }
+
+    /// Fails closed when an explicit `window_id` is not found or matches a blocked app.
+    /// When `window_id` is `None`, checks the focused window (and optionally all non-minimized
+    /// windows when capturing full desktop pixels).
+    async fn authorize_window(
+        &self,
+        window_id: Option<&str>,
+        check_all_visible_if_none: bool,
+    ) -> Result<Option<WindowInfo>> {
+        if let Some(id) = window_id {
+            let windows = self.backend.windows().list_windows().await?;
+            let win = windows
+                .into_iter()
+                .find(|w| w.window_id == id)
+                .ok_or_else(|| VisionError::WindowNotFound(id.into()))?;
+            self.policy.check_app_allowed(&win.app_id, &win.title)?;
+            return Ok(Some(win));
+        }
+
+        let focused = self.backend.windows().focused_window().await?;
+        if let Some(ref win) = focused {
+            self.policy.check_app_allowed(&win.app_id, &win.title)?;
+        }
+        if check_all_visible_if_none {
+            let windows = self.backend.windows().list_windows().await?;
+            for win in &windows {
+                if !win.minimized {
+                    self.policy.check_app_allowed(&win.app_id, &win.title)?;
+                }
+            }
+        }
+        Ok(focused)
+    }
+
+    async fn authorize_focused(&self) -> Result<()> {
+        if let Some(win) = self.backend.windows().focused_window().await? {
             self.policy.check_app_allowed(&win.app_id, &win.title)?;
         }
         Ok(())
     }
 
+    async fn authorize_point(&self, point: LogicalPoint) -> Result<()> {
+        self.authorize_focused().await?;
+        let windows = self.backend.windows().list_windows().await?;
+        for win in &windows {
+            if !win.minimized && win.bounds.contains_point(point) {
+                self.policy.check_app_allowed(&win.app_id, &win.title)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn authorize_pid(&self, pid: u32) -> Result<()> {
+        if pid == 0 {
+            return Ok(());
+        }
+        let windows = self.backend.windows().list_windows().await?;
+        for win in &windows {
+            if win.pid == pid {
+                self.policy.check_app_allowed(&win.app_id, &win.title)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn authorize_capture_target(&self, target: &CaptureTarget) -> Result<()> {
+        match target {
+            CaptureTarget::Window { window_id } => {
+                self.authorize_window(Some(window_id), false).await?;
+            }
+            CaptureTarget::FullDesktop => {
+                self.authorize_window(None, true).await?;
+            }
+            CaptureTarget::Monitor { monitor_id } => {
+                let windows = self.backend.windows().list_windows().await?;
+                for win in &windows {
+                    if !win.minimized
+                        && (win.monitor_id.as_deref() == Some(monitor_id.as_str())
+                            || win.monitor_id.is_none())
+                    {
+                        self.policy.check_app_allowed(&win.app_id, &win.title)?;
+                    }
+                }
+            }
+            CaptureTarget::Region { rect } => {
+                rect.validate()?;
+                let windows = self.backend.windows().list_windows().await?;
+                for win in &windows {
+                    if !win.minimized && win.bounds.intersection(*rect).is_some() {
+                        self.policy.check_app_allowed(&win.app_id, &win.title)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn capture_snapshot(
         &self,
+        session_id: Option<&str>,
         window_id: Option<&str>,
         include_ocr: bool,
         include_pixels: bool,
         languages: &[String],
         ocr_engine: OcrEngineKind,
+        register: bool,
     ) -> Result<(UiSnapshot, Option<CapturedFrame>)> {
-        let target_window = match window_id {
-            Some(id) => self
-                .backend
-                .windows()
-                .list_windows()
-                .await?
-                .into_iter()
-                .find(|w| w.window_id == id),
-            None => self.backend.windows().focused_window().await?,
-        };
-
         let need_frame = include_ocr || include_pixels;
+        let target_window = self
+            .authorize_window(window_id, need_frame && window_id.is_none())
+            .await?;
+
         let frame = if need_frame {
             let capture_target = target_window
                 .as_ref()
@@ -336,10 +576,14 @@ impl McpRuntime {
             None
         };
 
+        let effective_wid = target_window
+            .as_ref()
+            .map(|w| w.window_id.as_str())
+            .or(window_id);
         let mut walk = self
             .backend
             .a11y()
-            .walk_tree(window_id, &A11yWalkOptions::default())
+            .walk_tree(effective_wid, &A11yWalkOptions::default())
             .await?;
         self.policy.redact_a11y_node(&mut walk.root);
 
@@ -412,7 +656,7 @@ impl McpRuntime {
             &self.policy,
         );
 
-        let snapshot = UiSnapshot {
+        let mut snapshot = UiSnapshot {
             snapshot_id: format!("snap-{}", Uuid::new_v4().simple()),
             captured_at: Utc::now(),
             window: target_window,
@@ -421,19 +665,31 @@ impl McpRuntime {
             ocr_blocks,
             truncated: walk.truncated,
             timed_out: walk.timed_out,
+            frame_sha256: frame.as_ref().map(|f| f.sha256.clone()),
         };
-        self.refs.register_snapshot(snapshot.clone());
+        // Post-fusion scrubbing: mask any OCR/fused element or OCR block overlapping a password input.
+        self.policy.redact_snapshot(&mut snapshot);
+        if register {
+            self.refs
+                .register_snapshot_for_session(session_id, snapshot.clone());
+        }
         Ok((snapshot, frame))
     }
 
-    async fn handle_observe_ui(&self, args: ObserveUiArgs) -> Result<Value> {
+    async fn handle_observe_ui(
+        &self,
+        session_id: Option<&str>,
+        args: ObserveUiArgs,
+    ) -> Result<Value> {
         let (snapshot, frame) = self
             .capture_snapshot(
+                session_id,
                 args.window_id.as_deref(),
                 args.include_ocr,
                 args.include_som_image,
                 &args.languages,
                 args.ocr_engine,
+                true,
             )
             .await?;
 
@@ -454,9 +710,24 @@ impl McpRuntime {
         {
             let rgba = frame_to_rgba(f)?;
             let png = render_som_overlay_png(&rgba, &snapshot.elements, &f.transform)?;
+            if (png.len() as u64) > MAX_IMAGE_BYTES {
+                return Err(VisionError::PayloadTooLarge(format!(
+                    "SoM PNG ({} bytes) exceeds {} byte cap",
+                    png.len(),
+                    MAX_IMAGE_BYTES
+                )));
+            }
             Some(base64::engine::general_purpose::STANDARD.encode(png))
         } else {
             None
+        };
+
+        let (elements_out, elements_truncated) = if args.include_elements {
+            let (capped, was_capped) =
+                cap_elements_by_budget(&snapshot.elements, max_nodes, self.policy.max_output_bytes);
+            (Some(capped), was_capped)
+        } else {
+            (None, false)
         };
 
         Ok(json!({
@@ -465,32 +736,77 @@ impl McpRuntime {
             "window": snapshot.window,
             "compact": compact,
             "diff": diff,
-            "elements": snapshot.elements,
+            "elements": elements_out,
+            "elements_truncated": elements_truncated,
             "som_image_png_base64": som_image_png_base64,
-            "truncated": snapshot.truncated,
+            "truncated": snapshot.truncated || elements_truncated,
             "timed_out": snapshot.timed_out
         }))
     }
 
-    async fn handle_query_ui(&self, args: QueryUiArgs) -> Result<Value> {
+    async fn handle_query_ui(&self, session_id: Option<&str>, args: QueryUiArgs) -> Result<Value> {
+        let mut effective_window_id = args.window_id.clone();
+        if effective_window_id.is_none()
+            && let Some(ref wanted_app) = args.app_id
+        {
+            let needle = wanted_app.to_lowercase();
+            let wins = self.backend.windows().list_windows().await?;
+            let found = wins
+                .iter()
+                .find(|w| !w.minimized && w.app_id.to_lowercase().contains(&needle))
+                .or_else(|| {
+                    wins.iter()
+                        .find(|w| w.app_id.to_lowercase().contains(&needle))
+                });
+            if let Some(w) = found {
+                effective_window_id = Some(w.window_id.clone());
+            } else {
+                return Ok(json!({
+                    "ok": true,
+                    "snapshot_id": Value::Null,
+                    "count": 0,
+                    "matches": []
+                }));
+            }
+        }
+
         let (snapshot, _) = self
             .capture_snapshot(
-                args.window_id.as_deref(),
+                session_id,
+                effective_window_id.as_deref(),
+                args.include_ocr,
                 false,
-                false,
-                &[],
+                &args.languages,
                 OcrEngineKind::Auto,
+                true,
             )
             .await?;
+
+        if let Some(ref wanted_app) = args.app_id {
+            let needle = wanted_app.to_lowercase();
+            let matches_app = snapshot
+                .window
+                .as_ref()
+                .is_some_and(|w| w.app_id.to_lowercase().contains(&needle));
+            if !matches_app {
+                return Ok(json!({
+                    "ok": true,
+                    "snapshot_id": snapshot.snapshot_id,
+                    "count": 0,
+                    "matches": []
+                }));
+            }
+        }
 
         let name_pat = args.name_contains.as_deref().map(str::to_lowercase);
         let text_pat = args.text_contains.as_deref().map(str::to_lowercase);
 
-        let matches: Vec<_> = snapshot
+        let all_matches: Vec<_> = snapshot
             .elements
             .into_iter()
             .filter(|el| args.role.is_none_or(|r| el.role == r))
             .filter(|el| args.focused_only.is_none_or(|f| el.states.focused == f))
+            .filter(|el| args.visible_only.is_none_or(|v| el.states.visible == v))
             .filter(|el| {
                 name_pat
                     .as_deref()
@@ -507,62 +823,123 @@ impl McpRuntime {
             })
             .collect();
 
+        let total_matches = all_matches.len();
+        let (capped, truncated) = cap_elements_by_budget(
+            &all_matches,
+            self.policy.max_nodes,
+            self.policy.max_output_bytes,
+        );
+
         Ok(json!({
             "ok": true,
             "snapshot_id": snapshot.snapshot_id,
-            "count": matches.len(),
-            "matches": matches
+            "count": capped.len(),
+            "total_matches": total_matches,
+            "truncated": truncated,
+            "matches": capped
         }))
     }
 
-    async fn handle_wait_for(&self, args: WaitForArgs) -> Result<Value> {
+    async fn handle_wait_for(&self, session_id: Option<&str>, args: WaitForArgs) -> Result<Value> {
+        let cond = args.condition.as_str();
+        if !matches!(
+            cond,
+            "element_appears"
+                | "text_appears"
+                | "text_disappears"
+                | "window_opens"
+                | "screen_changes"
+        ) {
+            return Err(VisionError::InvalidInput(format!(
+                "unsupported wait_for condition: {cond}"
+            )));
+        }
+
+        let needle = args.target.as_deref().unwrap_or("").trim().to_lowercase();
+        if cond != "screen_changes" && needle.is_empty() {
+            return Err(VisionError::InvalidInput(format!(
+                "wait_for({cond}) requires a non-empty target"
+            )));
+        }
+
         let start = Instant::now();
-        let deadline = Duration::from_millis(args.timeout_ms.max(50));
+        let clamped_timeout = args.timeout_ms.clamp(50, MAX_WAIT_TIMEOUT_MS);
+        let deadline = Duration::from_millis(clamped_timeout);
         let poll = Duration::from_millis(args.poll_interval_ms.clamp(25, 1000));
-        let needle = args.target.as_deref().unwrap_or("").to_lowercase();
-        let initial_snap = self.refs.latest_snapshot();
+
+        if cond == "window_opens" {
+            loop {
+                let windows = self.backend.windows().list_windows().await?;
+                if let Some(found) = windows
+                    .into_iter()
+                    .find(|w| w.title.to_lowercase().contains(&needle))
+                {
+                    self.policy.check_app_allowed(&found.app_id, &found.title)?;
+                    return Ok(json!({
+                        "ok": true,
+                        "condition": args.condition,
+                        "elapsed_ms": start.elapsed().as_millis() as u64,
+                        "window": found
+                    }));
+                }
+                if start.elapsed() >= deadline {
+                    return Err(VisionError::Timeout(format!(
+                        "wait_for(window_opens:{needle}) timed out after {clamped_timeout}ms"
+                    )));
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+
+        let need_pixels = cond == "screen_changes";
+        let initial_snap = if cond == "screen_changes" {
+            match self.refs.latest_snapshot_for_session(session_id) {
+                Some(prev) if prev.frame_sha256.is_some() => Some(prev),
+                _ => {
+                    let (baseline, _) = self
+                        .capture_snapshot(
+                            session_id,
+                            args.window_id.as_deref(),
+                            args.include_ocr,
+                            true,
+                            &args.languages,
+                            OcrEngineKind::Auto,
+                            false,
+                        )
+                        .await?;
+                    Some(baseline)
+                }
+            }
+        } else {
+            None
+        };
 
         loop {
+            // Do NOT register intermediate polling snapshots so the client's LRU snapshot ring
+            // is never evicted by wait_for retries.
             let (snap, _) = self
                 .capture_snapshot(
+                    session_id,
                     args.window_id.as_deref(),
-                    false,
-                    false,
-                    &[],
+                    args.include_ocr,
+                    need_pixels,
+                    &args.languages,
                     OcrEngineKind::Auto,
+                    false,
                 )
                 .await?;
-            let matched = match args.condition.as_str() {
-                "element_appears" | "text_appears" => snap.elements.iter().any(|e| {
-                    e.name.to_lowercase().contains(&needle)
-                        || e.value
-                            .as_deref()
-                            .is_some_and(|v| v.to_lowercase().contains(&needle))
-                }),
-                "text_disappears" => !snap.elements.iter().any(|e| {
-                    e.name.to_lowercase().contains(&needle)
-                        || e.value
-                            .as_deref()
-                            .is_some_and(|v| v.to_lowercase().contains(&needle))
-                }),
-                "window_opens" => self
-                    .backend
-                    .windows()
-                    .list_windows()
-                    .await?
-                    .iter()
-                    .any(|w| w.title.to_lowercase().contains(&needle)),
+            let matched = match cond {
+                "element_appears" | "text_appears" => snap_contains_needle(&snap, &needle),
+                "text_disappears" => !snap_contains_needle(&snap, &needle),
                 "screen_changes" => initial_snap
                     .as_ref()
                     .is_some_and(|prev| compute_ui_diff(prev, &snap).changed),
-                other => {
-                    return Err(VisionError::InvalidInput(format!(
-                        "unsupported wait_for condition: {other}"
-                    )));
-                }
+                _ => false,
             };
 
             if matched {
+                self.refs
+                    .register_snapshot_for_session(session_id, snap.clone());
                 return Ok(json!({
                     "ok": true,
                     "condition": args.condition,
@@ -573,15 +950,15 @@ impl McpRuntime {
 
             if start.elapsed() >= deadline {
                 return Err(VisionError::Timeout(format!(
-                    "wait_for({}) timed out after {}ms",
-                    args.condition, args.timeout_ms
+                    "wait_for({}) timed out after {clamped_timeout}ms",
+                    args.condition
                 )));
             }
             tokio::time::sleep(poll).await;
         }
     }
 
-    fn handle_get_ui_diff(&self, args: &GetUiDiffArgs) -> Result<Value> {
+    fn handle_get_ui_diff(&self, session_id: Option<&str>, args: &GetUiDiffArgs) -> Result<Value> {
         let prev = self
             .refs
             .get_snapshot(&args.from_snapshot_id)
@@ -595,33 +972,57 @@ impl McpRuntime {
                 .ok_or_else(|| VisionError::NotFound(format!("snapshot '{id}' not found")))?,
             None => self
                 .refs
-                .latest_snapshot()
+                .latest_snapshot_for_session(session_id)
                 .ok_or_else(|| VisionError::NotFound("no latest snapshot available".into()))?,
         };
         let diff = compute_ui_diff(&prev, &curr);
         Ok(json!({ "ok": true, "diff": diff }))
     }
 
-    async fn handle_act(&self, args: ActArgs) -> Result<Value> {
-        let entry = self
-            .refs
-            .resolve(&args.element_ref, args.snapshot_id.as_deref())?;
+    async fn handle_act(&self, session_id: Option<&str>, args: ActArgs) -> Result<Value> {
+        let entry = self.refs.resolve_for_session(
+            session_id,
+            &args.element_ref,
+            args.snapshot_id.as_deref(),
+        )?;
         let prev_snap = self.refs.get_snapshot(&entry.snapshot_id);
+        if let Some(win) = prev_snap.as_ref().and_then(|s| s.window.as_ref()) {
+            self.policy.check_app_allowed(&win.app_id, &win.title)?;
+        }
+        if let Some(ref handle) = entry.element.native_handle {
+            self.authorize_pid(handle.pid).await?;
+        }
 
         let mut used_background = false;
         if args.background
+            && args.action != "hover"
             && let Some(handle) = &entry.element.native_handle
             && let Ok(a11y_action) = parse_a11y_action(&args.action, None)
         {
-            self.backend
+            match self
+                .backend
                 .a11y()
                 .invoke_node(handle, &entry.fingerprint, a11y_action)
-                .await?;
-            used_background = true;
+                .await
+            {
+                Ok(()) => {
+                    used_background = true;
+                }
+                Err(VisionError::UnsupportedCapability(_))
+                    if matches!(
+                        args.action.as_str(),
+                        "click" | "press" | "double_click" | "right_click"
+                    ) =>
+                {
+                    // Gracefully fall back to hardware input when this A11y node lacks the pattern.
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         if !used_background {
             let pt = entry.element.logical_center;
+            self.authorize_point(pt).await?;
             match args.action.as_str() {
                 "click" | "press" => {
                     self.backend
@@ -641,6 +1042,9 @@ impl McpRuntime {
                         .click(pt, MouseButton::Right, ClickKind::Single, &[])
                         .await?;
                 }
+                "hover" => {
+                    self.backend.input().move_cursor(pt).await?;
+                }
                 other => {
                     return Err(VisionError::InvalidInput(format!(
                         "action '{other}' requires a native accessibility handle"
@@ -649,9 +1053,21 @@ impl McpRuntime {
             }
         }
 
+        let verify_wid = prev_snap
+            .as_ref()
+            .and_then(|s| s.window.as_ref())
+            .map(|w| w.window_id.as_str());
         let diff = if args.verify {
             let (post, _) = self
-                .capture_snapshot(None, false, false, &[], OcrEngineKind::Auto)
+                .capture_snapshot(
+                    session_id,
+                    verify_wid,
+                    false,
+                    false,
+                    &[],
+                    OcrEngineKind::Auto,
+                    true,
+                )
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
         } else {
@@ -667,43 +1083,87 @@ impl McpRuntime {
         }))
     }
 
-    async fn handle_fill(&self, args: FillArgs) -> Result<Value> {
-        let entry = self
-            .refs
-            .resolve(&args.element_ref, args.snapshot_id.as_deref())?;
+    async fn handle_fill(&self, session_id: Option<&str>, args: FillArgs) -> Result<Value> {
+        let entry = self.refs.resolve_for_session(
+            session_id,
+            &args.element_ref,
+            args.snapshot_id.as_deref(),
+        )?;
         let prev_snap = self.refs.get_snapshot(&entry.snapshot_id);
+        if let Some(win) = prev_snap.as_ref().and_then(|s| s.window.as_ref()) {
+            self.policy.check_app_allowed(&win.app_id, &win.title)?;
+        }
+        if let Some(ref handle) = entry.element.native_handle {
+            self.authorize_pid(handle.pid).await?;
+        }
 
         let mut used_background = false;
         if args.background
             && let Some(handle) = &entry.element.native_handle
         {
-            self.backend
+            match self
+                .backend
                 .a11y()
                 .invoke_node(
                     handle,
                     &entry.fingerprint,
                     A11yAction::SetValue(args.text.clone()),
                 )
-                .await?;
-            used_background = true;
+                .await
+            {
+                Ok(()) => {
+                    used_background = true;
+                }
+                Err(VisionError::UnsupportedCapability(_)) => {
+                    // Gracefully fall back to hardware click + select-all + replace typing.
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         if !used_background {
+            let pt = entry.element.logical_center;
+            self.authorize_point(pt).await?;
             self.backend
                 .input()
-                .click(
-                    entry.element.logical_center,
-                    MouseButton::Left,
-                    ClickKind::Single,
-                    &[],
-                )
+                .click(pt, MouseButton::Left, ClickKind::Single, &[])
                 .await?;
+            self.authorize_focused().await?;
+            // Replace existing field contents cleanly before typing new text.
+            let _ = self
+                .backend
+                .input()
+                .press_key(&KeyChord {
+                    modifiers: vec![Modifier::Mod],
+                    key: "a".into(),
+                })
+                .await;
+            let _ = self
+                .backend
+                .input()
+                .press_key(&KeyChord {
+                    modifiers: vec![],
+                    key: "BackSpace".into(),
+                })
+                .await;
             self.backend.input().type_text(&args.text).await?;
         }
 
+        let verify_wid = prev_snap
+            .as_ref()
+            .and_then(|s| s.window.as_ref())
+            .map(|w| w.window_id.as_str());
         let diff = if args.verify {
             let (post, _) = self
-                .capture_snapshot(None, false, false, &[], OcrEngineKind::Auto)
+                .capture_snapshot(
+                    session_id,
+                    verify_wid,
+                    false,
+                    false,
+                    &[],
+                    OcrEngineKind::Auto,
+                    true,
+                )
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
         } else {
@@ -718,40 +1178,101 @@ impl McpRuntime {
         }))
     }
 
-    async fn handle_batch_actions(&self, args: BatchActionsArgs) -> Result<Value> {
+    async fn handle_batch_actions(
+        &self,
+        session_id: Option<&str>,
+        args: BatchActionsArgs,
+    ) -> Result<Value> {
+        if args.steps.len() > MAX_BATCH_STEPS {
+            return Err(VisionError::InvalidInput(format!(
+                "batch_actions accepts at most {MAX_BATCH_STEPS} steps (got {})",
+                args.steps.len()
+            )));
+        }
+
         let mut results = Vec::with_capacity(args.steps.len());
+        let mut all_ok = true;
         for (idx, step) in args.steps.into_iter().enumerate() {
             if step.tool == "batch_actions" {
-                return Err(VisionError::InvalidInput(
-                    "nested batch_actions calls are forbidden".into(),
-                ));
+                let err =
+                    VisionError::InvalidInput("nested batch_actions calls are forbidden".into());
+                if args.abort_on_error {
+                    return Ok(json!({
+                        "ok": false,
+                        "aborted_at_step": idx,
+                        "failed_tool": step.tool,
+                        "error": err.to_payload(),
+                        "steps": results
+                    }));
+                }
+                all_ok = false;
+                results.push(json!({
+                    "step": idx,
+                    "tool": step.tool,
+                    "ok": false,
+                    "error": err.to_payload()
+                }));
+                continue;
             }
-            match Box::pin(self.call_tool(&step.tool, step.args)).await {
+            match Box::pin(self.call_tool_in_session(session_id, &step.tool, step.args)).await {
                 Ok(res) => {
-                    results
-                        .push(json!({ "step": idx, "tool": step.tool, "ok": true, "result": res }));
+                    let step_ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    results.push(json!({
+                        "step": idx,
+                        "tool": step.tool,
+                        "ok": step_ok,
+                        "result": res
+                    }));
+                    if !step_ok {
+                        all_ok = false;
+                        if args.abort_on_error {
+                            return Ok(json!({
+                                "ok": false,
+                                "aborted_at_step": idx,
+                                "failed_tool": step.tool,
+                                "steps": results
+                            }));
+                        }
+                    }
                 }
                 Err(err) => {
-                    if args.abort_on_error {
-                        return Err(err);
-                    }
+                    all_ok = false;
+                    let payload = err.to_payload();
                     results.push(json!({
                         "step": idx,
                         "tool": step.tool,
                         "ok": false,
-                        "error": err.to_payload()
+                        "error": payload
                     }));
+                    if args.abort_on_error {
+                        // Return completed prior steps alongside the failure so side effects are never lost.
+                        return Ok(json!({
+                            "ok": false,
+                            "aborted_at_step": idx,
+                            "failed_tool": step.tool,
+                            "error": payload,
+                            "steps": results
+                        }));
+                    }
                 }
             }
         }
-        Ok(json!({ "ok": true, "steps": results }))
+        Ok(json!({ "ok": all_ok, "steps": results }))
     }
 
     async fn handle_screenshot(&self, args: ScreenshotArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
+        self.authorize_capture_target(&target).await?;
         let frame = self.backend.capture().capture(target).await?;
         let rgba = frame_to_rgba(&frame)?;
         let encoded = encode_rgba(&rgba, args.format)?;
+        if (encoded.len() as u64) > MAX_IMAGE_BYTES {
+            return Err(VisionError::PayloadTooLarge(format!(
+                "encoded screenshot ({} bytes) exceeds {} byte cap",
+                encoded.len(),
+                MAX_IMAGE_BYTES
+            )));
+        }
         let image_base64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
         Ok(json!({
             "ok": true,
@@ -767,6 +1288,7 @@ impl McpRuntime {
 
     async fn handle_screenshot_and_ocr(&self, args: ScreenshotAndOcrArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
+        self.authorize_capture_target(&target).await?;
         let frame = self.backend.capture().capture(target).await?;
         let langs = resolve_effective_languages(
             &self.paths.models_dir(),
@@ -819,6 +1341,12 @@ impl McpRuntime {
                 "inspect_image_ocr requires file_path or non-empty file_paths".into(),
             ));
         }
+        if paths_to_scan.len() > MAX_INSPECT_FILES {
+            return Err(VisionError::InvalidInput(format!(
+                "inspect_image_ocr accepts at most {MAX_INSPECT_FILES} files per call (got {})",
+                paths_to_scan.len()
+            )));
+        }
 
         let langs = resolve_effective_languages(
             &self.paths.models_dir(),
@@ -827,66 +1355,85 @@ impl McpRuntime {
         );
 
         let mut results = Vec::with_capacity(paths_to_scan.len());
+        let mut all_ok = true;
         for raw_path in paths_to_scan {
-            let p = Path::new(&raw_path);
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            match self
+                .inspect_single_image(&raw_path, &langs, args.ocr_engine)
+                .await
             {
-                let svg = inspect_svg_file(p, true)?;
-                results.push(json!({
-                    "file_path": raw_path,
-                    "kind": "svg",
-                    "svg": svg
-                }));
-                continue;
+                Ok(entry) => results.push(entry),
+                Err(err) => {
+                    all_ok = false;
+                    results.push(json!({
+                        "file_path": raw_path,
+                        "ok": false,
+                        "error": err.to_payload()
+                    }));
+                }
             }
+        }
 
-            let (rgba, raw_bytes) = load_image_file(p)?;
-            let (w, h) = rgba.dimensions();
-            let digest = sha256_hex(&raw_bytes);
-            let transform = CaptureTransform::identity(w, h);
-            let visual_boxes = detect_visual_boxes(&rgba, &transform);
+        Ok(json!({ "ok": all_ok, "results": results }))
+    }
 
-            let frame = CapturedFrame {
-                width: w,
-                height: h,
-                rgba: rgba.into_raw(),
-                transform,
-                captured_at: Utc::now(),
-                sha256: digest.clone(),
-            };
-
-            let cache_key = CacheKey::new(
-                &digest,
-                &langs,
-                args.ocr_engine,
-                transform.cache_fingerprint(),
-            );
-            let blocks = if let Some(cached) = self.file_ocr_cache.get(&cache_key) {
-                cached
-            } else {
-                let outcome = self
-                    .ocr_router
-                    .recognize_frame(&frame, &langs, args.ocr_engine, self.backend.native_ocr())
-                    .await?;
-                self.file_ocr_cache
-                    .insert(cache_key, outcome.blocks.clone());
-                outcome.blocks
-            };
-
-            results.push(json!({
+    async fn inspect_single_image(
+        &self,
+        raw_path: &str,
+        langs: &[String],
+        ocr_engine: OcrEngineKind,
+    ) -> Result<Value> {
+        let p = Path::new(raw_path);
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        {
+            let svg = inspect_svg_file(p, true)?;
+            return Ok(json!({
                 "file_path": raw_path,
-                "kind": "raster",
-                "width": w,
-                "height": h,
-                "sha256": digest,
-                "blocks": blocks,
-                "visual_boxes": visual_boxes
+                "ok": true,
+                "kind": "svg",
+                "svg": svg
             }));
         }
 
-        Ok(json!({ "ok": true, "results": results }))
+        let (rgba, raw_bytes) = load_image_file(p)?;
+        let (w, h) = rgba.dimensions();
+        let digest = sha256_hex(&raw_bytes);
+        let transform = CaptureTransform::identity(w, h);
+        let visual_boxes = detect_visual_boxes(&rgba, &transform);
+
+        let frame = CapturedFrame {
+            width: w,
+            height: h,
+            rgba: rgba.into_raw(),
+            transform,
+            captured_at: Utc::now(),
+            sha256: digest.clone(),
+        };
+
+        let cache_key = CacheKey::new(&digest, langs, ocr_engine, transform.cache_fingerprint());
+        let blocks = if let Some(cached) = self.file_ocr_cache.get(&cache_key) {
+            cached
+        } else {
+            let outcome = self
+                .ocr_router
+                .recognize_frame(&frame, langs, ocr_engine, self.backend.native_ocr())
+                .await?;
+            self.file_ocr_cache
+                .insert(cache_key, outcome.blocks.clone());
+            outcome.blocks
+        };
+
+        Ok(json!({
+            "file_path": raw_path,
+            "ok": true,
+            "kind": "raster",
+            "width": w,
+            "height": h,
+            "sha256": digest,
+            "blocks": blocks,
+            "visual_boxes": visual_boxes
+        }))
     }
 
     async fn handle_find_text_in_image(&self, args: FindTextInImageArgs) -> Result<Value> {
@@ -970,12 +1517,42 @@ impl McpRuntime {
             self.frame_cache.invalidate_all();
             self.file_ocr_cache.invalidate_all();
         }
-        Ok(json!({ "ok": true, "status": status }))
+
+        let caps = self.backend.capabilities();
+        let onnx = self.ocr_router.onnx_status();
+        let tess_ok = tokio::task::spawn_blocking(probe_tesseract_binary)
+            .await
+            .is_ok_and(|r| r.is_ok());
+        let engine_warning = if !caps.native_ocr && !onnx.ready && !tess_ok {
+            Some(format!(
+                "Traineddata models were checked/installed, but no local OCR engine (ONNX or tesseract binary) is currently available. {}",
+                tesseract_install_hint()
+            ))
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "ok": true,
+            "status": status,
+            "ocr_engines": {
+                "native_ocr": caps.native_ocr,
+                "onnx_ready": onnx.ready,
+                "tesseract_available": tess_ok
+            },
+            "warning": engine_warning
+        }))
     }
 
-    async fn handle_click(&self, args: ClickArgs) -> Result<Value> {
+    async fn handle_click(&self, session_id: Option<&str>, args: ClickArgs) -> Result<Value> {
         let point = if let Some(ref_id) = args.element_ref.as_deref() {
-            self.refs.resolve(ref_id, None)?.element.logical_center
+            let entry = self.refs.resolve_for_session(session_id, ref_id, None)?;
+            if let Some(snap) = self.refs.get_snapshot(&entry.snapshot_id)
+                && let Some(ref win) = snap.window
+            {
+                self.policy.check_app_allowed(&win.app_id, &win.title)?;
+            }
+            entry.element.logical_center
         } else if let (Some(x), Some(y)) = (args.x, args.y) {
             LogicalPoint::new(x, y)
         } else {
@@ -983,11 +1560,69 @@ impl McpRuntime {
                 "click requires either (x, y) or ref".into(),
             ));
         };
+        point.validate()?;
+        self.authorize_point(point).await?;
         self.backend
             .input()
             .click(point, args.button, args.kind, &args.modifiers)
             .await?;
         Ok(json!({ "ok": true, "point": point }))
+    }
+}
+
+fn snap_contains_needle(snap: &UiSnapshot, needle_lower: &str) -> bool {
+    snap.elements.iter().any(|e| {
+        e.name.to_lowercase().contains(needle_lower)
+            || e.value
+                .as_deref()
+                .is_some_and(|v| v.to_lowercase().contains(needle_lower))
+    }) || snap
+        .ocr_blocks
+        .iter()
+        .any(|b| b.text.to_lowercase().contains(needle_lower))
+}
+
+fn cap_elements_by_budget<T: serde::Serialize + Clone>(
+    items: &[T],
+    max_nodes: usize,
+    max_bytes: usize,
+) -> (Vec<T>, bool) {
+    let mut out = Vec::with_capacity(items.len().min(max_nodes));
+    let mut approx_bytes = 2usize; // "[]"
+    let mut truncated = items.len() > max_nodes;
+    for item in items.iter().take(max_nodes) {
+        let item_size = serde_json::to_string(item).map_or(256, |s| s.len() + 1);
+        if !out.is_empty() && approx_bytes.saturating_add(item_size) > max_bytes {
+            truncated = true;
+            break;
+        }
+        approx_bytes = approx_bytes.saturating_add(item_size);
+        out.push(item.clone());
+    }
+    (out, truncated)
+}
+
+fn infer_id_space(handle_id: &str) -> IdSpace {
+    if handle_id.starts_with("atspi://") {
+        IdSpace::Atspi
+    } else if handle_id.starts_with("uia://") {
+        IdSpace::Uia
+    } else if handle_id.starts_with("ax://") {
+        IdSpace::Ax
+    } else if handle_id.starts_with("mock://") {
+        IdSpace::Mock
+    } else {
+        IdSpace::NativeWm
+    }
+}
+
+fn tesseract_install_hint() -> String {
+    if cfg!(target_os = "linux") {
+        "Install Tesseract: sudo apt install tesseract-ocr (or dnf/pacman equivalent)".into()
+    } else if cfg!(target_os = "macos") {
+        "Install Tesseract: brew install tesseract".into()
+    } else {
+        "Install Tesseract: winget install UB-Mannheim.TesseractOCR".into()
     }
 }
 

@@ -20,6 +20,8 @@ pub struct UiDiff {
     pub from_snapshot_id: String,
     pub to_snapshot_id: String,
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pixel_changed: bool,
     pub added_elements: Vec<UiElement>,
     pub removed_elements: Vec<UiElement>,
     pub modified_elements: Vec<ElementChange>,
@@ -27,30 +29,43 @@ pub struct UiDiff {
     pub text_removed: Vec<String>,
 }
 
-fn identity_key(el: &UiElement) -> String {
+fn base_identity_key(el: &UiElement) -> String {
     if let Some(handle) = &el.native_handle {
-        return format!("h:{}:{:?}", handle.handle_id, el.role);
+        return format!("h:{}:{}:{:?}", handle.pid, handle.handle_id, el.role);
     }
     format!(
-        "e:{:?}:{}:{},{}",
+        "e:{:?}:{:?}:{}:{},{},{}x{}",
+        el.source,
         el.role,
         el.name,
-        (el.logical_bbox.x / 16.0).round() as i64,
-        (el.logical_bbox.y / 16.0).round() as i64
+        el.logical_bbox.x.round() as i64,
+        el.logical_bbox.y.round() as i64,
+        el.logical_bbox.width.round() as i64,
+        el.logical_bbox.height.round() as i64
     )
 }
 
-/// Computes a deterministic structural & textual delta between `prev` and `curr`.
-pub fn compute_ui_diff(prev: &UiSnapshot, curr: &UiSnapshot) -> UiDiff {
-    let mut prev_map: BTreeMap<String, &UiElement> = BTreeMap::new();
-    for el in &prev.elements {
-        prev_map.insert(identity_key(el), el);
+fn index_elements(elements: &[UiElement]) -> BTreeMap<String, &UiElement> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut map: BTreeMap<String, &UiElement> = BTreeMap::new();
+    for el in elements {
+        let base = base_identity_key(el);
+        let occ = counts.entry(base.clone()).or_insert(0);
+        let key = if *occ == 0 {
+            base
+        } else {
+            format!("{base}#{}", *occ)
+        };
+        *occ += 1;
+        map.insert(key, el);
     }
+    map
+}
 
-    let mut curr_map: BTreeMap<String, &UiElement> = BTreeMap::new();
-    for el in &curr.elements {
-        curr_map.insert(identity_key(el), el);
-    }
+/// Computes a deterministic structural, textual, and frame-hash delta between `prev` and `curr`.
+pub fn compute_ui_diff(prev: &UiSnapshot, curr: &UiSnapshot) -> UiDiff {
+    let prev_map = index_elements(&prev.elements);
+    let curr_map = index_elements(&curr.elements);
 
     let mut added_elements = Vec::new();
     let mut removed_elements = Vec::new();
@@ -111,7 +126,13 @@ pub fn compute_ui_diff(prev: &UiSnapshot, curr: &UiSnapshot) -> UiDiff {
         .map(|s| (*s).to_string())
         .collect();
 
-    let changed = !added_elements.is_empty()
+    let pixel_changed = match (&prev.frame_sha256, &curr.frame_sha256) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+
+    let changed = pixel_changed
+        || !added_elements.is_empty()
         || !removed_elements.is_empty()
         || !modified_elements.is_empty()
         || !text_added.is_empty()
@@ -121,6 +142,7 @@ pub fn compute_ui_diff(prev: &UiSnapshot, curr: &UiSnapshot) -> UiDiff {
         from_snapshot_id: prev.snapshot_id.clone(),
         to_snapshot_id: curr.snapshot_id.clone(),
         changed,
+        pixel_changed,
         added_elements,
         removed_elements,
         modified_elements,
@@ -176,6 +198,7 @@ mod tests {
                 el("@e2", "n2", "OldField", None),
             ],
             ocr_blocks: vec![],
+            frame_sha256: Some("hash-1".into()),
             truncated: false,
             timed_out: false,
         };
@@ -189,15 +212,60 @@ mod tests {
                 el("@e3", "n3", "Submit", None),
             ],
             ocr_blocks: vec![],
+            frame_sha256: Some("hash-2".into()),
             truncated: false,
             timed_out: false,
         };
 
         let diff = compute_ui_diff(&s1, &s2);
         assert!(diff.changed);
+        assert!(diff.pixel_changed);
         assert_eq!(diff.added_elements.len(), 1);
         assert_eq!(diff.removed_elements.len(), 1);
         assert_eq!(diff.modified_elements.len(), 1);
         assert_eq!(diff.modified_elements[0].name, "Username");
+    }
+
+    #[test]
+    fn duplicate_close_labels_do_not_collapse_in_diff() {
+        let make_label = |ref_id: &str, x: f64, y: f64| UiElement {
+            ref_id: ref_id.into(),
+            source: ElementSource::Ocr,
+            role: A11yRole::Label,
+            name: "10 USD".into(),
+            value: None,
+            states: A11yState::default(),
+            logical_bbox: LogicalRect::new(x, y, 40.0, 12.0),
+            logical_center: LogicalPoint::new(x + 20.0, y + 6.0),
+            window_bbox: None,
+            image_bbox: None,
+            confidence: 0.9,
+            native_handle: None,
+        };
+        let s1 = UiSnapshot {
+            snapshot_id: "s1".into(),
+            captured_at: Utc::now(),
+            window: None,
+            transform: CaptureTransform::identity(1920, 1080),
+            elements: vec![make_label("@e1", 10.0, 4.0), make_label("@e2", 16.0, 4.0)],
+            ocr_blocks: vec![],
+            frame_sha256: None,
+            truncated: false,
+            timed_out: false,
+        };
+        let s2 = UiSnapshot {
+            snapshot_id: "s2".into(),
+            captured_at: Utc::now(),
+            window: None,
+            transform: CaptureTransform::identity(1920, 1080),
+            elements: vec![make_label("@e1", 10.0, 4.0)],
+            ocr_blocks: vec![],
+            frame_sha256: None,
+            truncated: false,
+            timed_out: false,
+        };
+        let diff = compute_ui_diff(&s1, &s2);
+        assert!(diff.changed);
+        assert_eq!(diff.removed_elements.len(), 1);
     }
 }

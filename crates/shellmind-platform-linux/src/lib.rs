@@ -150,6 +150,10 @@ mod backend {
             .await
         }
 
+        async fn move_cursor(&self, point: LogicalPoint) -> Result<()> {
+            input::move_cursor(&self.session, &self.portal_input, point).await
+        }
+
         async fn drag(
             &self,
             from: LogicalPoint,
@@ -184,7 +188,7 @@ mod backend {
     #[async_trait]
     impl AppLauncher for LinuxPlatformBackend {
         async fn list_apps(&self) -> Result<Vec<AppInfo>> {
-            Ok(launcher::scan_installed_apps())
+            Ok(launcher::list_installed_apps_with_status(&self.session).await)
         }
 
         async fn launch_app(&self, app_id: &str, timeout_ms: u64) -> Result<WindowInfo> {
@@ -218,8 +222,7 @@ mod backend {
             PlatformCapabilities {
                 os: "linux".into(),
                 display_server: self.session.display_server_label(),
-                zero_copy_capture: self.session.dbus_address.is_some()
-                    || self.session.x11_display.is_some(),
+                zero_copy_capture: false,
                 occluded_window_capture: false,
                 background_a11y_invoke: self.session.dbus_address.is_some(),
                 native_ocr: false,

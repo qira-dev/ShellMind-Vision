@@ -27,8 +27,8 @@ Image / Live Frame (RAM RGBA8) + Active Languages (e.g. ["eng"] or ["ben", "eng"
 ## Gate-0 On-Demand Language Protocol
 
 1. **Lean English Default:** On first launch, only `["eng"]` is active so cold install and startup stay instantaneous.
-2. **Dynamic Provisioning (Zero Restart):** Calling the MCP tool `ensure_language` (or CLI `shellmind-vision lang add <code>`) downloads the requested `tessdata_fast` 4.1.0 model (~0.5–4 MB) into the OS cache directory with atomic `.tmp` write + `.sha256` integrity receipt, downloads companion `eng.traineddata` if missing, and auto-activates the language pair alongside English (e.g., `["ben", "eng"]`).
-3. **Bounded Active Combo (`<= 3` Models):** Active languages persist in `~/.local/state/shellmindvision/active_languages.json` and are capped at at most 3 concurrent models to prevent OCR latency blowup.
+2. **Dynamic Provisioning (Zero Restart & Pinned SHA-256):** Calling the MCP tool `ensure_language` (or CLI `shellmind-vision lang add <code>`) downloads the requested `tessdata_fast` 4.1.0 model (~0.5–4.1 MB) into the OS cache directory, verifies it against its compile-time pinned SHA-256 digest under an exclusive `.install.lock`, writes atomically via unique temp file + `sync_all()`, ensures companion `eng.traineddata` is present, and auto-activates the language pair alongside English (e.g., `["ben", "eng"]`).
+3. **Bounded Active Combo (`<= 3` Models) & Linux Prerequisite:** Active languages persist in `~/.local/state/shellmindvision/active_languages.json` and are capped at at most 3 concurrent models to prevent OCR latency blowup. Note: macOS and Windows ship built-in OS-Native OCR; Linux Tier-3 fallback invokes the `tesseract` CLI (`sudo apt install tesseract-ocr`) unless Tier-2 ONNX (`libonnxruntime`) is provisioned.
 
 ---
 

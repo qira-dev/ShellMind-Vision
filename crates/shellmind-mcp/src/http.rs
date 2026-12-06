@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthConfig;
 use crate::handlers::McpRuntime;
-use crate::protocol::dispatch_payload;
+use crate::protocol::dispatch_payload_with_session;
 
 /// Maximum concurrent SSE sessions allowed by the daemon.
 pub const MAX_SSE_SESSIONS: usize = 64;
@@ -98,7 +98,22 @@ fn check_origin_and_host(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), R
         )
             .into_response());
     }
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(first_host) = hosts.next() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Host header required" })),
+        )
+            .into_response());
+    };
+    if hosts.next().is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Duplicate Host header forbidden" })),
+        )
+            .into_response());
+    }
+    let host = first_host.to_str().ok();
     if !auth.is_host_allowed(host) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -110,9 +125,22 @@ fn check_origin_and_host(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), R
 }
 
 fn check_bearer(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), Response> {
-    let auth_hdr = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
+    let mut auths = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = auths.next() else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing Bearer token" })),
+        )
+            .into_response());
+    };
+    if auths.next().is_some() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Duplicate Authorization header forbidden" })),
+        )
+            .into_response());
+    }
+    let auth_hdr = first.to_str().ok();
     if !auth.verify_bearer_header(auth_hdr) {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -152,6 +180,7 @@ async fn handle_health(State(state): State<Arc<HttpServerState>>, headers: Heade
         "ok": true,
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
+        "mode": state.runtime.runtime_mode,
         "binary_sha256": state.runtime.binary_sha256,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH
@@ -195,10 +224,13 @@ async fn handle_mcp_post(
         .filter(|s| !s.is_empty())
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_string);
 
-    let mut resp = match dispatch_payload(&state.runtime, payload).await {
-        Some(val) => (StatusCode::OK, Json(val)).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
-    };
+    let mut resp =
+        match dispatch_payload_with_session(&state.runtime, payload, Some(session_id.as_str()))
+            .await
+        {
+            Some(val) => (StatusCode::OK, Json(val)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        };
 
     if let Ok(hdr_val) = HeaderValue::from_str(&session_id) {
         resp.headers_mut().insert("mcp-session-id", hdr_val);
@@ -301,9 +333,34 @@ async fn handle_sse_message(
         }
     };
 
-    if let Some(resp_val) = dispatch_payload(&state.runtime, payload).await {
+    if let Some(resp_val) =
+        dispatch_payload_with_session(&state.runtime, payload, Some(query.session_id.as_str()))
+            .await
+    {
         let serialized = serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".into());
-        let _ = tx.send(serialized).await;
+        match tx.try_send(serialized) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Evict stalled SSE consumer instead of blocking HTTP handlers indefinitely.
+                state.sse_sessions.lock().remove(&query.session_id);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "error": "SSE session buffer full (stalled reader evicted)"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                state.sse_sessions.lock().remove(&query.session_id);
+                return (
+                    StatusCode::GONE,
+                    Json(json!({ "ok": false, "error": "SSE session closed" })),
+                )
+                    .into_response();
+            }
+        }
     }
     StatusCode::ACCEPTED.into_response()
 }

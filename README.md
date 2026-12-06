@@ -34,10 +34,10 @@ Desktop AI agents routinely fail on real operating systems in two predictable wa
 
 **ShellMind Vision** eliminates both failure modes with a deterministic, systems-engineered Pure-Rust architecture:
 
-- **Zero External Runtimes & Zero Disk Writes:** One self-contained **~8.9 MiB** native binary (`~3.1–3.7 MB` compressed). Live screenshots and Set-of-Mark `[eN]` overlays stay 100% in RAM.
+- **Zero External Runtimes & RAM-First Capture Pipeline:** One self-contained **~9 MiB** native binary (`~3.1–3.8 MB` compressed). Live screenshots on X11, Windows, and macOS stay 100% in RAM (Wayland XDG Desktop Portal Screenshot returns a portal-created temporary file URI that ShellMind Vision reads into RAM and immediately unlinks); Set-of-Mark `[eN]` overlays stay 100% in RAM.
 - **Silent Background Control First:** Uses native OS Accessibility APIs (`AT-SPI2` D-Bus / `COM UIA` / `AXUIElement`) to inspect trees, fill fields, and invoke buttons (`act(ref="@eN", background=true)`) **without moving the user's cursor**—and skips screen capture completely when `include_ocr: false`.
-- **HiDPI-Exact Coordinate Algebra & RAII `InputGuard`:** Handles negative monitor origins, fractional Windows scaling (125%/150%), and macOS Retina 2× coordinates deterministically; RAII `Drop` releases every held key/mouse button in LIFO order on any error or panic.
-- **Script-Aware 3-Tier OCR + Gate-0 124-Language Engine:** Ships lean with English (`eng`) active by default, provisions any of 124+ languages on demand (`ensure_language`) with zero daemon restart, and never silently drops Bengali, Hindi, Arabic, Japanese, or Chinese text onto an English-only recognizer.
+- **HiDPI-Exact Coordinate Algebra & RAII `InputGuard`:** Handles negative monitor origins, fractional Windows scaling (125%/150%), and macOS Retina 2× coordinates deterministically; RAII `Drop` releases every held key/mouse button in interleaved LIFO order on any error or panic.
+- **Script-Aware 3-Tier OCR + Gate-0 124-Model Engine:** Ships lean with English (`eng`) active by default, provisions any of 124 SHA-256-pinned `tessdata_fast` 4.1.0 models (123 languages + `osd`) on demand (`ensure_language`) with zero daemon restart, and never silently drops Bengali, Hindi, Arabic, Japanese, or Chinese text onto an English-only recognizer. (macOS & Windows include built-in Tier-1 OS-Native OCR; Linux uses optional Tier-2 ONNX PP-OCR or Tier-3 `tesseract-ocr`.)
 
 ---
 
@@ -88,13 +88,13 @@ flowchart LR
     GATE --> E_OCR["2. 3-Tier Script-Aware OCR\nTier 1: Apple Vision / WinRT\nTier 2: ONNX DBNet+CTC · Tier 3: 124-Lang"]
     GATE --> E_GEOM["3. Structural SVG & Contours\nroxmltree + kurbo Exact Bezier\nPure-Rust Edge Contours · SoM [eN]"]
 
-    E_A11Y & E_OCR & E_GEOM --> FUSE["Spatial IoU Deduplicator\nPriority: A11y > OCR > Contour\nSHA-256 @eN RefRegistry"]
+    E_A11Y & E_OCR & E_GEOM --> FUSE["Spatial IoU Deduplicator\nPriority: A11y > OCR > VisualIcon\nSession-Scoped @eN RefRegistry"]
     FUSE --> OUT["Compact Grounded Snapshot\n84.4% YAML Compaction · UI Diff\nBijective Logical & Physical Coords"]
 ```
 
 ### Runtime Execution Protocol: Silent `@eN` Verification, RAII `InputGuard` & Diff Loop
 
-When an AI agent invokes `act` or `fill` on a grounded handle `@eN`, `shellmind-mcp` never performs a blind coordinate click—it validates the live element's SHA-256 fingerprint, attempts silent background Accessibility invocation first, guards any physical fallback with OS boundary checks and RAII `InputGuard`, and optionally verifies the resulting state change via `get_ui_diff`:
+When an AI agent invokes `act` or `fill` on a grounded handle `@eN`, `shellmind-mcp` never performs a blind coordinate click—it enforces `SafetyPolicy`, validates the live element's `(expected_name, expected_role, pid)` fingerprint, attempts silent background Accessibility invocation first, guards any hardware fallback with OS boundary checks and RAII `InputGuard`, and optionally verifies the resulting state change on the same target window via `get_ui_diff`:
 
 ```mermaid
 sequenceDiagram
@@ -106,24 +106,24 @@ sequenceDiagram
     AGENT->>MCP: observe_ui(include_ocr=false)
     MCP->>OS: Zero-capture native A11y tree walk (AT-SPI2 / UIA / AX)
     OS-->>MCP: Live nodes + logical bounds + native handles
-    MCP->>MCP: Mask password fields, assign @eN + SHA-256 fingerprints
+    MCP->>MCP: Enforce SafetyPolicy, mask password subtrees, assign session @eN + (name, role, pid) fingerprints
     MCP-->>AGENT: Compact YAML snapshot_id + @eN handles
 
     AGENT->>MCP: act(ref="@e4", background=true, verify=true) / fill(ref="@e2", text)
-    MCP->>OS: Resolve native handle & verify live fingerprint (role + name + handle)
+    MCP->>OS: Resolve session handle & verify live fingerprint (name + role + pid)
     alt Fingerprint mismatch (UI mutated)
         MCP-->>AGENT: Fail-closed STALE_ELEMENT_REF (zero blind click)
     else Silent Background Accessibility Path (default)
         OS->>APP: InvokePattern / ValuePattern / AXPress / AT-SPI2 Action (zero cursor move)
         APP-->>OS: Action acknowledged
-    else Physical Grounded Fallback (background=false or non-A11y canvas)
+    else Hardware Input Fallback (background=false or non-A11y canvas)
         OS->>OS: Verify OS guards (UIPI / TCC / SecureInput / ScreenLock)
         OS->>OS: Acquire RAII InputGuard (LIFO Drop releases held keys & mouse buttons)
         OS->>APP: HiDPI-transformed SendInput / CGEvent / Wayland Portal / XTest
         OS->>OS: InputGuard::release_all()
     end
 
-    MCP->>OS: Post-action snapshot -> compute structural UI diff
+    MCP->>OS: Post-action target-window snapshot -> compute structural UI diff
     MCP-->>AGENT: { ok: true, mode, diff: { changed, added, removed, modified } }
 ```
 
@@ -165,11 +165,11 @@ ShellMind Vision keeps **element provenance**, **execution mode**, and **OS boun
 
 | Field / Mode | Value | Crate Origin | Exact Guarantee & Evidence |
 | :--- | :--- | :--- | :--- |
-| **Action Mode**<br>(`act` / `fill`) | **`background_a11y`** | `shellmind-platform-*` | Action executed silently via native OS Accessibility handle (`AT-SPI2` / `COM UIA` / `AXUIElement`) after live SHA-256 fingerprint match—zero physical cursor or focus hijack. |
-| **Action Mode** | **`physical_grounded`** | `shellmind-core` + `platform-*` | Action dispatched via HiDPI-transformed OS input (`Wayland Portal`/`XTest`/`SendInput`/`CGEvent`) inside RAII `InputGuard` after OS boundary probes succeed. |
-| **Observation Source**<br>(`observe_ui`) | **`a11y` / `ocr` / `contour`** | `shellmind-vision` | Every fused `UiElement` carries its exact provenance, logical + physical bounding boxes, `@eN` ref, and password-masked value (`••••••••`). |
-| **Vector Geometry**<br>(`inspect_svg`) | **`svg_structural`** | `shellmind-vision::svg` | Exact XML DOM + `<defs>`/`<symbol>`/`<use>` resolution (cycle-safe) + `kurbo` analytical Bezier extrema in `viewBox` user coordinates. |
-| **Fail-Closed Errors**<br>(`error_code`) | **`STALE_ELEMENT_REF`**, **`ELEVATION_REQUIRED_UIPI`**, **`SECURE_INPUT_ACTIVE`**, **`SCREEN_LOCKED`**, **`PERMISSION_DENIED_*`** | `shellmind-core::error` | Explicit, structured `SCREAMING_SNAKE_CASE` error payloads with `recoverable` flag—never silent no-op drops or swallowed clicks. |
+| **Action Mode**<br>(`act` / `fill`) | **`background_a11y`** | `shellmind-platform-*` | Action executed silently via native OS Accessibility handle (`AT-SPI2` / `COM UIA` / `AXUIElement`) after live `(expected_name, expected_role, pid)` fingerprint match—zero physical cursor or focus hijack. |
+| **Action Mode** | **`hardware_input`** | `shellmind-core` + `platform-*` | Action dispatched via HiDPI-transformed OS input (`Wayland Portal`/`XTest`/`SendInput`/`CGEvent`) inside RAII `InputGuard` after `SafetyPolicy` and OS boundary probes succeed. |
+| **Observation Source**<br>(`observe_ui`) | **`a11y` / `a11y+ocr` / `ocr` / `visual_icon`** | `shellmind-vision` | Every fused `UiElement` carries its exact provenance, logical + physical bounding boxes, session-scoped `@eN` ref, and recursive/post-fusion password masking (`••••••••`). |
+| **Vector Geometry**<br>(`inspect_svg`) | **`svg_structural`** | `shellmind-vision::svg` | Exact XML DOM + `<defs>`/`<symbol>`/`<use>` resolution (iterative depth/expansion-capped) + `kurbo` analytical Bezier extrema in `viewBox` user coordinates. |
+| **Fail-Closed Errors**<br>(`error_code`) | **`STALE_ELEMENT_REF`**, **`POLICY_DENIED`**, **`ELEVATION_REQUIRED_UIPI`**, **`SECURE_INPUT_ACTIVE`**, **`SCREEN_LOCKED`**, **`PERMISSION_DENIED_*`** | `shellmind-core::error` | Explicit, structured `SCREAMING_SNAKE_CASE` error payloads with `recoverable` flag—never silent no-op drops or swallowed clicks. |
 
 ---
 
@@ -194,7 +194,7 @@ ShellMind Vision keeps **element provenance**, **execution mode**, and **OS boun
 | :---: | :--- | :--- |
 | **Tier 1** | **OS-Native Hardware OCR** (`Apple Vision` / `WinRT OCR`) | Selected automatically when the OS recognizer supports **all** requested scripts (zero download, Neural Engine / WinRT accelerated). Automatically bypassed for unsupported scripts. |
 | **Tier 2** | **Dynamic ONNX PP-OCR** (`ort` `load-dynamic`, DBNet + SVTR/CRNN + CTC) | Fast CPU/GPU neural OCR via dynamically discovered `libonnxruntime`. Guarded by `keys_cover_languages()` so English dictionaries never silently drop Indic/Arabic/CJK scripts. |
-| **Tier 3** | **124-Language `tessdata_fast` Fallback** | Allowlisted 124-language catalog (`ben`, `hin`, `ara`, `jpn`, `chi_sim`, etc.) with atomic `.tmp` writes, `.sha256` receipts, and strict `TESSDATA_PREFIX` completeness checks. |
+| **Tier 3** | **124-Model `tessdata_fast` 4.1.0 Fallback** | Allowlisted 124-entry catalog (123 languages + `osd`, e.g. `ben`, `hin`, `ara`, `jpn`, `chi_sim`) with compile-time pinned SHA-256 verification, cross-process `.install.lock`, atomic writes, and strict `TESSDATA_PREFIX` completeness checks (requires `tesseract` CLI on PATH for Tier-3 execution). |
 
 **Gate-0 On-Demand Protocol:** Only English (`["eng"]`) is active out of the box. Calling `ensure_language({"language": "ben"})` or `shellmind-vision lang add ben` downloads `ben.traineddata` (~855 KB) plus companion `eng.traineddata` if absent, and auto-activates `["ben", "eng"]` (capped at `<= 3` active models) with **zero daemon restart**. See [docs/ocr-languages.md](docs/ocr-languages.md).
 
@@ -306,12 +306,12 @@ cargo build --release --locked -p shellmind-cli
 
 ## Security & Privacy Model
 
-- **Zero-Disk-Write Captures:** Live screenshots stay exclusively in RAM.
-- **Hardened Localhost HTTP/SSE:** Enforces `Host` allowlist (`403`), `Origin` rejection (`403`), constant-time `Bearer` token auth (`401`), `Content-Type: application/json` (`415`), and 16 MiB cap (`413`).
-- **`SafetyPolicy` Redaction:** Password fields unconditionally serialize as `••••••••`; password managers are blocked by default; `launch_app` uses OS-indexed allowlists only.
-- **SLSA Provenance & SHA-256 Verification:** Verify any release archive with:
+- **RAM-First Pixel Pipeline:** Live captures on X11, Windows, and macOS stay exclusively in RAM (Wayland XDG Desktop Portal Screenshot writes a portal-managed temporary file URI that ShellMind Vision reads into RAM and immediately unlinks).
+- **Hardened Localhost HTTP/SSE:** Enforces single allowlisted `Host` (`403`), `Origin` rejection (`403`), constant-time RFC 7235 case-insensitive `Bearer` auth (`401`), `Content-Type: application/json` (`415`), non-blocking SSE eviction, non-loopback `--host` refusal, and 16 MiB body cap (`413`).
+- **Global `SafetyPolicy` & Redaction:** Password subtrees and overlapping OCR blocks unconditionally serialize as `••••••••`; password managers are blocked across every observation, capture, input, A11y, and window-control tool; `launch_app` uses OS-indexed allowlists only; malformed `policy.toml` fails closed.
+- **Pinned 124-Model SHA-256 & SLSA Provenance:** Every `tessdata_fast` 4.1.0 model is verified against a compile-time pinned SHA-256 digest; verify any release archive with:
   ```bash
-  gh attestation verify shellmind-vision-v1.0.1-x86_64-unknown-linux-gnu.tar.gz --repo qira-dev/ShellMind-Vision
+  gh attestation verify shellmind-vision-v2.0.1-x86_64-unknown-linux-gnu.tar.gz --repo qira-dev/ShellMind-Vision
   ```
 
 See [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.md).

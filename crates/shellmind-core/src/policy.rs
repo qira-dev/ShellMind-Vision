@@ -1,11 +1,13 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::coords::LogicalRect;
 use crate::error::{Result, VisionError};
-use crate::model::{A11yNode, A11yRole, UiElement};
+use crate::model::{A11yNode, A11yRole, ElementSource, UiElement, UiSnapshot};
 
 /// Masked placeholder string for password / secure text fields.
 pub const PASSWORD_MASK: &str = "••••••••";
@@ -106,39 +108,104 @@ impl SafetyPolicy {
         Ok(())
     }
 
-    /// Recursively masks password field values in an accessibility tree.
+    /// Recursively masks password field values (and child text within password subtrees)
+    /// in an accessibility tree.
     pub fn redact_a11y_node(&self, node: &mut A11yNode) {
-        if self.redact_passwords
-            && (node.role == A11yRole::PasswordInput || node.states.password)
-            && node.value.as_ref().is_some_and(|v| !v.is_empty())
-        {
-            node.value = Some(PASSWORD_MASK.to_string());
+        self.redact_a11y_node_inner(node, false);
+    }
+
+    fn redact_a11y_node_inner(&self, node: &mut A11yNode, in_password_subtree: bool) {
+        let is_pw =
+            in_password_subtree || node.role == A11yRole::PasswordInput || node.states.password;
+        if self.redact_passwords && is_pw {
+            node.states.password = true;
+            if node.value.as_ref().is_some_and(|v| !v.is_empty()) {
+                node.value = Some(PASSWORD_MASK.to_string());
+            }
+            // WebKit/Electron often expose typed characters in child StaticText/Label nodes
+            // inside a PasswordInput container. Mask descendant names to prevent leakage.
+            if in_password_subtree && !node.name.is_empty() {
+                node.name = PASSWORD_MASK.to_string();
+            }
         }
         for child in &mut node.children {
-            self.redact_a11y_node(child);
+            self.redact_a11y_node_inner(child, is_pw);
         }
     }
 
     /// Masks password field values in a `UiElement`.
     pub fn redact_element(&self, el: &mut UiElement) {
-        if self.redact_passwords
-            && (el.role == A11yRole::PasswordInput || el.states.password)
-            && el.value.as_ref().is_some_and(|v| !v.is_empty())
-        {
-            el.value = Some(PASSWORD_MASK.to_string());
+        if self.redact_passwords && (el.role == A11yRole::PasswordInput || el.states.password) {
+            el.states.password = true;
+            if el.value.as_ref().is_some_and(|v| !v.is_empty()) {
+                el.value = Some(PASSWORD_MASK.to_string());
+            }
+        }
+    }
+
+    /// Post-fusion redaction pass across all `UiElement`s and `OcrBlock`s in a `UiSnapshot`.
+    /// Masks values on password nodes AND redacts any OCR elements/blocks spatially overlapping
+    /// a password input bounding box so secrets cannot leak via OCR names, diffs, or resources.
+    pub fn redact_snapshot(&self, snapshot: &mut UiSnapshot) {
+        if !self.redact_passwords {
+            return;
+        }
+        let pw_boxes: Vec<LogicalRect> = snapshot
+            .elements
+            .iter()
+            .filter(|el| el.role == A11yRole::PasswordInput || el.states.password)
+            .map(|el| el.logical_bbox)
+            .filter(|b| b.width > 0.0 && b.height > 0.0)
+            .collect();
+
+        for el in &mut snapshot.elements {
+            self.redact_element(el);
+            let overlaps_pw = pw_boxes.iter().any(|pw| {
+                pw.contains_point(el.logical_center)
+                    || pw
+                        .intersection(el.logical_bbox)
+                        .is_some_and(|inter| inter.area() >= el.logical_bbox.area() * 0.25)
+            });
+            if overlaps_pw && matches!(el.source, ElementSource::Ocr | ElementSource::A11yAndOcr) {
+                el.states.password = true;
+                if el.source == ElementSource::Ocr && !el.name.is_empty() {
+                    el.name = PASSWORD_MASK.to_string();
+                }
+                if el.value.as_ref().is_some_and(|v| !v.is_empty()) {
+                    el.value = Some(PASSWORD_MASK.to_string());
+                }
+            }
+        }
+
+        if !pw_boxes.is_empty() {
+            for block in &mut snapshot.ocr_blocks {
+                let overlaps_pw = pw_boxes.iter().any(|pw| {
+                    pw.contains_point(block.logical_bbox.center())
+                        || pw.intersection(block.logical_bbox).is_some()
+                });
+                if overlaps_pw {
+                    block.text = PASSWORD_MASK.to_string();
+                    block.text_raw = PASSWORD_MASK.to_string();
+                    for w in &mut block.words {
+                        w.text = PASSWORD_MASK.to_string();
+                        w.text_raw = PASSWORD_MASK.to_string();
+                    }
+                }
+            }
         }
     }
 }
 
 /// Validates that a file exists, is a regular file (blocks `/dev/zero` OOM), and is within `max_bytes`.
 pub fn validate_regular_file(path: &Path, max_bytes: u64) -> Result<u64> {
-    let meta = fs::metadata(path).map_err(|e| {
+    let file = File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             VisionError::NotFound(format!("file not found: {}", path.display()))
         } else {
             VisionError::Io(e)
         }
     })?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(VisionError::InvalidInput(format!(
             "path is not a regular file: {}",
@@ -155,6 +222,47 @@ pub fn validate_regular_file(path: &Path, max_bytes: u64) -> Result<u64> {
         )));
     }
     Ok(len)
+}
+
+/// Opens a regular file once, validates via `fstat` on the open descriptor (eliminating symlink
+/// TOCTOU races and `/dev/zero` or FIFO hangs), and reads at most `max_bytes` into memory.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            VisionError::NotFound(format!("file not found: {}", path.display()))
+        } else {
+            VisionError::Io(e)
+        }
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(VisionError::InvalidInput(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let stated_len = meta.len();
+    if stated_len > max_bytes {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "file '{}' is {} bytes (max {} bytes)",
+            path.display(),
+            stated_len,
+            max_bytes
+        )));
+    }
+
+    let capacity = usize::try_from(stated_len.min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(capacity);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "file '{}' exceeded maximum allowed size of {} bytes during read",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -181,11 +289,95 @@ mod tests {
                 visible: true,
                 ..Default::default()
             },
-            bounds: None,
+            bounds: Some(LogicalRect::new(10.0, 20.0, 200.0, 32.0)),
             native_handle: None,
-            children: vec![],
+            children: vec![A11yNode {
+                uid: "pw-child".into(),
+                role: A11yRole::Label,
+                name: "super-secret-123".into(),
+                value: Some("super-secret-123".into()),
+                description: None,
+                states: A11yState::default(),
+                bounds: Some(LogicalRect::new(12.0, 22.0, 180.0, 28.0)),
+                native_handle: None,
+                children: vec![],
+            }],
         };
         policy.redact_a11y_node(&mut node);
+        assert_eq!(node.name, "Password");
         assert_eq!(node.value.as_deref(), Some(PASSWORD_MASK));
+        assert_eq!(node.children[0].name, PASSWORD_MASK);
+        assert_eq!(node.children[0].value.as_deref(), Some(PASSWORD_MASK));
+        assert!(node.children[0].states.password);
+    }
+
+    #[test]
+    fn redact_snapshot_scrubs_ocr_overlapping_password_fields() {
+        use crate::coords::{CaptureTransform, LogicalPoint, PhysicalRect};
+        use crate::model::{OcrBlock, OcrWord};
+        use chrono::Utc;
+
+        let policy = SafetyPolicy::default();
+        let mut snap = UiSnapshot {
+            snapshot_id: "s1".into(),
+            captured_at: Utc::now(),
+            window: None,
+            transform: CaptureTransform::identity(800, 600),
+            elements: vec![
+                UiElement {
+                    ref_id: "@e1".into(),
+                    source: ElementSource::A11y,
+                    role: A11yRole::PasswordInput,
+                    name: "Password".into(),
+                    value: Some("hunter2".into()),
+                    states: A11yState {
+                        password: true,
+                        ..Default::default()
+                    },
+                    logical_bbox: LogicalRect::new(50.0, 100.0, 200.0, 32.0),
+                    logical_center: LogicalPoint::new(150.0, 116.0),
+                    window_bbox: None,
+                    image_bbox: None,
+                    confidence: 1.0,
+                    native_handle: None,
+                },
+                UiElement {
+                    ref_id: "@e2".into(),
+                    source: ElementSource::Ocr,
+                    role: A11yRole::Label,
+                    name: "hunter2".into(),
+                    value: None,
+                    states: A11yState::default(),
+                    logical_bbox: LogicalRect::new(55.0, 104.0, 80.0, 20.0),
+                    logical_center: LogicalPoint::new(95.0, 114.0),
+                    window_bbox: None,
+                    image_bbox: None,
+                    confidence: 0.95,
+                    native_handle: None,
+                },
+            ],
+            ocr_blocks: vec![OcrBlock {
+                text: "hunter2".into(),
+                text_raw: "hunter2".into(),
+                confidence: 0.95,
+                logical_bbox: LogicalRect::new(55.0, 104.0, 80.0, 20.0),
+                image_bbox: PhysicalRect::new(55, 104, 80, 20),
+                words: vec![OcrWord {
+                    text: "hunter2".into(),
+                    text_raw: "hunter2".into(),
+                    confidence: 0.95,
+                    logical_bbox: LogicalRect::new(55.0, 104.0, 80.0, 20.0),
+                    image_bbox: PhysicalRect::new(55, 104, 80, 20),
+                }],
+            }],
+            frame_sha256: None,
+            truncated: false,
+            timed_out: false,
+        };
+        policy.redact_snapshot(&mut snap);
+        assert_eq!(snap.elements[0].value.as_deref(), Some(PASSWORD_MASK));
+        assert_eq!(snap.elements[1].name, PASSWORD_MASK);
+        assert_eq!(snap.ocr_blocks[0].text, PASSWORD_MASK);
+        assert_eq!(snap.ocr_blocks[0].words[0].text, PASSWORD_MASK);
     }
 }

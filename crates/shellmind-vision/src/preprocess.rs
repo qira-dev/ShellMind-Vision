@@ -1,20 +1,25 @@
-use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use image::{DynamicImage, GrayImage, ImageFormat as ImgFmt, Luma, RgbaImage};
-use shellmind_core::policy::{MAX_IMAGE_BYTES, validate_regular_file};
+use image::Limits;
+use image::{DynamicImage, GrayImage, ImageFormat as ImgFmt, ImageReader, Luma, RgbaImage};
+use shellmind_core::policy::{MAX_IMAGE_BYTES, read_regular_file_bounded};
 use shellmind_core::{CapturedFrame, ImageFormat, Result, VisionError};
 
-/// Loads an image file (PNG, JPEG, WebP, BMP, TIFF) enforcing regular-file & 64 MiB cap.
+/// Maximum decoded image edge dimension allowed (prevents decompression memory bombs).
+pub const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
+
+/// Maximum decoded image pixel allocation budget (256 MiB).
+pub const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Loads an image file (PNG, JPEG, WebP, BMP, TIFF) via single-open `fstat` & 64 MiB bounded read.
 pub fn load_image_file(path: &Path) -> Result<(RgbaImage, Vec<u8>)> {
-    validate_regular_file(path, MAX_IMAGE_BYTES)?;
-    let bytes = fs::read(path)?;
+    let bytes = read_regular_file_bounded(path, MAX_IMAGE_BYTES)?;
     let img = decode_image_bytes(&bytes)?;
     Ok((img.to_rgba8(), bytes))
 }
 
-/// Decodes PNG, JPEG, WebP, BMP, or TIFF bytes in RAM.
+/// Decodes PNG, JPEG, WebP, BMP, or TIFF bytes in RAM with strict dimension & allocation caps.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage> {
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(VisionError::PayloadTooLarge(format!(
@@ -23,7 +28,16 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage> {
             MAX_IMAGE_BYTES
         )));
     }
-    image::load_from_memory(bytes)
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| VisionError::InvalidInput(format!("failed to sniff image format: {e}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader
+        .decode()
         .map_err(|e| VisionError::InvalidInput(format!("failed to decode image: {e}")))
 }
 

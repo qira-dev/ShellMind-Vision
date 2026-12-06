@@ -15,13 +15,15 @@ use shellmind_core::{
 use shellmind_platform::{
     CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier, MouseButton,
 };
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
-    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow, ReleaseDC, SRCCOPY,
-    SelectObject,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -41,10 +43,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
+    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WINDOWPLACEMENT, WM_CLOSE,
 };
 use windows::core::PWSTR;
 
@@ -126,16 +129,26 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
             let mut pid = 0_u32;
             GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
 
+            let minimized = IsIconic(hwnd).as_bool();
             let mut rect = RECT::default();
-            let dwm_ok = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&raw mut rect).cast(),
-                size_of::<RECT>() as u32,
-            )
-            .is_ok();
-            if !dwm_ok {
-                let _ = GetWindowRect(hwnd, &raw mut rect);
+            if minimized {
+                // Iconic windows report parked `(-32000, -32000)` via GetWindowRect; use normal placement instead.
+                let mut wp: WINDOWPLACEMENT = zeroed();
+                wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(hwnd, &raw mut wp).is_ok() {
+                    rect = wp.rcNormalPosition;
+                }
+            } else {
+                let dwm_ok = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut rect).cast(),
+                    size_of::<RECT>() as u32,
+                )
+                .is_ok();
+                if !dwm_ok {
+                    let _ = GetWindowRect(hwnd, &raw mut rect);
+                }
             }
             let w = (rect.right - rect.left).max(0);
             let h = (rect.bottom - rect.top).max(0);
@@ -160,7 +173,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
                 app_id,
                 title,
                 focused: hwnd == *fg_hwnd,
-                minimized: IsIconic(hwnd).as_bool(),
+                minimized,
                 monitor_id,
                 bounds: LogicalRect::new(
                     f64::from(rect.left),
@@ -279,41 +292,172 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
     }
 }
 
+/// Maximum RGBA buffer size allowed for a single GDI screen/window capture (256 MiB).
+const MAX_GDI_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct CompatDcGuard(HDC);
+impl Drop for CompatDcGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct BitmapGuard(HBITMAP);
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+struct SelectedObjectGuard {
+    hdc: HDC,
+    prev: HGDIOBJ,
+}
+impl Drop for SelectedObjectGuard {
+    fn drop(&mut self) {
+        if !self.hdc.0.is_null() && !self.prev.0.is_null() {
+            unsafe {
+                let _ = SelectObject(self.hdc, self.prev);
+            }
+        }
+    }
+}
+
+fn validate_capture_dims(w: i32, h: i32) -> Result<(u32, u32)> {
+    if w <= 0 || h <= 0 {
+        return Err(VisionError::InvalidCoordinates(format!(
+            "invalid capture dimensions {w}x{h}"
+        )));
+    }
+    let bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    if bytes > MAX_GDI_CAPTURE_BYTES {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "capture {w}x{h} ({bytes} bytes) exceeds {} byte GDI safety cap",
+            MAX_GDI_CAPTURE_BYTES
+        )));
+    }
+    Ok((w as u32, h as u32))
+}
+
 fn capture_hwnd_ram(hwnd: HWND) -> Result<CapturedFrame> {
     unsafe {
-        let mut rect = RECT::default();
-        if DwmGetWindowAttribute(
+        if IsIconic(hwnd).as_bool() {
+            return Err(VisionError::InvalidInput(
+                "cannot capture a minimized Windows HWND; restore/activate the window first".into(),
+            ));
+        }
+
+        // Allocate the PrintWindow bitmap at full GetWindowRect dimensions (PrintWindow renders
+        // from GetWindowRect origin including the ~7px invisible DWM resize border), then crop
+        // precisely to DWMWA_EXTENDED_FRAME_BOUNDS so OCR/SoM coordinates have 0px border drift.
+        let mut win_rect = RECT::default();
+        GetWindowRect(hwnd, &raw mut win_rect)
+            .map_err(|e| VisionError::WindowNotFound(format!("GetWindowRect failed: {e}")))?;
+        let full_width = win_rect.right - win_rect.left;
+        let full_height = win_rect.bottom - win_rect.top;
+        let (uw, uh) = validate_capture_dims(full_width, full_height)?;
+
+        let mut dwm_rect = win_rect;
+        let has_dwm = DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut rect).cast(),
+            (&raw mut dwm_rect).cast(),
             size_of::<RECT>() as u32,
         )
-        .is_err()
+        .is_ok();
+
+        let hdc_screen = ScreenDcGuard(GetDC(None));
+        if hdc_screen.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "GetDC(None) returned null HDC".into(),
+            ));
+        }
+        let hdc_mem = CompatDcGuard(CreateCompatibleDC(hdc_screen.0));
+        if hdc_mem.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "CreateCompatibleDC returned null HDC".into(),
+            ));
+        }
+        let hbmp = BitmapGuard(CreateCompatibleBitmap(
+            hdc_screen.0,
+            full_width,
+            full_height,
+        ));
+        if hbmp.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "CreateCompatibleBitmap returned null HBITMAP".into(),
+            ));
+        }
+
+        // Scope SelectedObjectGuard so `hbmp` is cleanly deselected BEFORE `GetDIBits` (Win32 contract).
         {
-            GetWindowRect(hwnd, &raw mut rect)
-                .map_err(|e| VisionError::WindowNotFound(format!("GetWindowRect failed: {e}")))?;
+            let prev = SelectObject(hdc_mem.0, HGDIOBJ(hbmp.0.0));
+            if prev.0.is_null() {
+                return Err(VisionError::Internal("SelectObject(hbmp) failed".into()));
+            }
+            let _sel = SelectedObjectGuard {
+                hdc: hdc_mem.0,
+                prev,
+            };
+
+            // PrintWindow with PW_RENDERFULLCONTENT captures occluded / DWM-composited windows in RAM.
+            // Never silently fall back to screen BitBlt (which captures whatever occludes the window).
+            if !PrintWindow(hwnd, hdc_mem.0, PW_RENDERFULLCONTENT).as_bool() {
+                return Err(VisionError::Internal(
+                    "PrintWindow(PW_RENDERFULLCONTENT) failed for target HWND".into(),
+                ));
+            }
         }
-        let w = (rect.right - rect.left).max(1);
-        let h = (rect.bottom - rect.top).max(1);
 
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let hbmp = CreateCompatibleBitmap(hdc_screen, w, h);
-        let old = SelectObject(hdc_mem, hbmp);
+        let full_rgba = extract_dib_rgba(hdc_mem.0, hbmp.0, uw, uh)?;
 
-        // PrintWindow with PW_RENDERFULLCONTENT captures occluded / DWM-composited windows in RAM!
-        let ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT).as_bool();
-        if !ok {
-            let _ = BitBlt(
-                hdc_mem, 0, 0, w, h, hdc_screen, rect.left, rect.top, SRCCOPY,
-            );
-        }
-
-        let rgba = extract_dib_rgba(hdc_mem, hbmp, w as u32, h as u32)?;
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
+        // Crop away invisible DWM shadow/resize borders when DWM bounds sit cleanly inside win_rect.
+        let (rgba, out_width, out_height, final_rect) = if has_dwm
+            && dwm_rect.left >= win_rect.left
+            && dwm_rect.top >= win_rect.top
+            && dwm_rect.right <= win_rect.right
+            && dwm_rect.bottom <= win_rect.bottom
+            && dwm_rect.right > dwm_rect.left
+            && dwm_rect.bottom > dwm_rect.top
+            && (dwm_rect.left != win_rect.left
+                || dwm_rect.top != win_rect.top
+                || dwm_rect.right != win_rect.right
+                || dwm_rect.bottom != win_rect.bottom)
+        {
+            let ox = (dwm_rect.left - win_rect.left) as usize;
+            let oy = (dwm_rect.top - win_rect.top) as usize;
+            let cw = (dwm_rect.right - dwm_rect.left) as usize;
+            let ch = (dwm_rect.bottom - dwm_rect.top) as usize;
+            let mut cropped = Vec::with_capacity(cw * ch * 4);
+            let stride = (uw as usize) * 4;
+            for row in 0..ch {
+                let start = (oy + row) * stride + ox * 4;
+                let end = start + cw * 4;
+                cropped.extend_from_slice(&full_rgba[start..end]);
+            }
+            (cropped, cw as u32, ch as u32, dwm_rect)
+        } else {
+            (full_rgba, uw, uh, win_rect)
+        };
 
         let sha256 = sha256_hex(&rgba);
         let dpi = GetDpiForWindow(hwnd);
@@ -323,15 +467,15 @@ fn capture_hwnd_ram(hwnd: HWND) -> Result<CapturedFrame> {
             1.0
         };
         let region = LogicalRect::new(
-            f64::from(rect.left),
-            f64::from(rect.top),
-            f64::from(w),
-            f64::from(h),
+            f64::from(final_rect.left),
+            f64::from(final_rect.top),
+            f64::from(out_width),
+            f64::from(out_height),
         );
-        let transform = CaptureTransform::from_region(region, w as u32, h as u32, dpi_scale)?;
+        let transform = CaptureTransform::from_region(region, out_width, out_height, dpi_scale)?;
         Ok(CapturedFrame {
-            width: w as u32,
-            height: h as u32,
+            width: out_width,
+            height: out_height,
             rgba,
             transform,
             captured_at: Utc::now(),
@@ -345,27 +489,47 @@ fn capture_screen_rect(region: LogicalRect, dpi_scale: f64) -> Result<CapturedFr
     let y = region.y.round() as i32;
     let w = (region.width.round() as i32).max(1);
     let h = (region.height.round() as i32).max(1);
+    let (uw, uh) = validate_capture_dims(w, h)?;
 
     unsafe {
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let hbmp = CreateCompatibleBitmap(hdc_screen, w, h);
-        let old = SelectObject(hdc_mem, hbmp);
+        let hdc_screen = ScreenDcGuard(GetDC(None));
+        if hdc_screen.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "GetDC(None) returned null HDC".into(),
+            ));
+        }
+        let hdc_mem = CompatDcGuard(CreateCompatibleDC(hdc_screen.0));
+        if hdc_mem.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "CreateCompatibleDC returned null HDC".into(),
+            ));
+        }
+        let hbmp = BitmapGuard(CreateCompatibleBitmap(hdc_screen.0, w, h));
+        if hbmp.0.0.is_null() {
+            return Err(VisionError::Internal(
+                "CreateCompatibleBitmap returned null HBITMAP".into(),
+            ));
+        }
 
-        BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY)
-            .map_err(|e| VisionError::Internal(format!("BitBlt capture failed: {e}")))?;
+        {
+            let prev = SelectObject(hdc_mem.0, HGDIOBJ(hbmp.0.0));
+            if prev.0.is_null() {
+                return Err(VisionError::Internal("SelectObject(hbmp) failed".into()));
+            }
+            let _sel = SelectedObjectGuard {
+                hdc: hdc_mem.0,
+                prev,
+            };
+            BitBlt(hdc_mem.0, 0, 0, w, h, hdc_screen.0, x, y, SRCCOPY)
+                .map_err(|e| VisionError::Internal(format!("BitBlt capture failed: {e}")))?;
+        }
 
-        let rgba = extract_dib_rgba(hdc_mem, hbmp, w as u32, h as u32)?;
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-
+        let rgba = extract_dib_rgba(hdc_mem.0, hbmp.0, uw, uh)?;
         let sha256 = sha256_hex(&rgba);
-        let transform = CaptureTransform::from_region(region, w as u32, h as u32, dpi_scale)?;
+        let transform = CaptureTransform::from_region(region, uw, uh, dpi_scale)?;
         Ok(CapturedFrame {
-            width: w as u32,
-            height: h as u32,
+            width: uw,
+            height: uh,
             rgba,
             transform,
             captured_at: Utc::now(),
@@ -530,8 +694,9 @@ pub fn drag(
     ])?;
     guard.track_mouse_down(held_btn);
 
-    let steps = (duration_ms / 16).clamp(4, 60);
-    let delay = Duration::from_millis((duration_ms / steps).max(4));
+    let clamped_ms = duration_ms.min(10_000);
+    let steps = (clamped_ms / 16).clamp(4, 60);
+    let delay = Duration::from_millis((clamped_ms / steps).max(4));
     for i in 1..=steps {
         let t = (i as f64) / (steps as f64);
         let cx = from.x + (to.x - from.x) * t;
@@ -549,6 +714,19 @@ pub fn drag(
     guard.track_mouse_up(held_btn);
     guard.release_all();
     Ok(())
+}
+
+pub fn move_cursor(point: LogicalPoint) -> Result<()> {
+    point.validate()?;
+    check_uipi_for_foreground()?;
+    let (vx, vy, vw, vh) = virtual_screen_metrics();
+    let (nx, ny) = to_virtual_desktop_abs(point.x, point.y, vx, vy, vw, vh);
+    send_inputs(&[mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
 }
 
 pub fn scroll(point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
@@ -645,16 +823,19 @@ fn check_uipi_for_hwnd(hwnd: HWND) -> Result<()> {
         GetWindowThreadProcessId(hwnd, Some(&raw mut target_pid));
     }
     if target_pid == 0 {
-        return Ok(());
+        return Err(VisionError::WindowNotFound(
+            "target HWND has no valid owning process (pid 0)".into(),
+        ));
     }
     let self_elevated = is_current_process_elevated().unwrap_or(false);
     if self_elevated {
         return Ok(());
     }
-    if is_pid_elevated(target_pid).unwrap_or(false) {
+    // Fail closed when target elevation cannot be queried (ERROR_ACCESS_DENIED on High-IL/SYSTEM/PPL).
+    if is_pid_elevated(target_pid).unwrap_or(true) {
         return Err(VisionError::ElevationRequiredUipi {
             message: format!(
-                "target window (pid {target_pid}) runs elevated while daemon is non-elevated"
+                "target window (pid {target_pid}) runs elevated or protected (UIPI) while daemon is non-elevated"
             ),
         });
     }
@@ -672,16 +853,22 @@ fn is_current_process_elevated() -> Option<bool> {
 }
 
 fn is_pid_elevated(pid: u32) -> Option<bool> {
+    let access_denied = ERROR_ACCESS_DENIED.to_hresult();
     unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let proc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(err) if err.code() == access_denied => return Some(true),
+            Err(_) => return None,
+        };
         let mut token = windows::Win32::Foundation::HANDLE::default();
-        let ok = OpenProcessToken(proc, TOKEN_QUERY, &raw mut token).is_ok();
-        let res = if ok {
-            let r = query_token_elevation(token);
-            let _ = CloseHandle(token);
-            r
-        } else {
-            None
+        let res = match OpenProcessToken(proc, TOKEN_QUERY, &raw mut token) {
+            Ok(()) => {
+                let r = query_token_elevation(token);
+                let _ = CloseHandle(token);
+                r
+            }
+            Err(err) if err.code() == access_denied => Some(true),
+            Err(_) => None,
         };
         let _ = CloseHandle(proc);
         res
@@ -718,6 +905,27 @@ pub fn scan_start_menu_apps() -> Vec<AppInfo> {
     }
     apps.sort_by(|a, b| a.app_id.cmp(&b.app_id));
     apps.dedup_by(|a, b| a.app_id == b.app_id);
+
+    // Enrich `running` and `pid` from currently open windows.
+    if let Ok(windows) = list_windows() {
+        for app in &mut apps {
+            let app_lc = app.app_id.to_ascii_lowercase();
+            if let Some(win) = windows.iter().find(|w| {
+                let stem = w
+                    .app_id
+                    .strip_suffix(".exe")
+                    .or_else(|| w.app_id.strip_suffix(".EXE"))
+                    .unwrap_or(&w.app_id)
+                    .to_ascii_lowercase();
+                stem == app_lc || w.title.to_ascii_lowercase().contains(&app_lc)
+            }) {
+                app.running = true;
+                if win.pid > 0 {
+                    app.pid = Some(win.pid);
+                }
+            }
+        }
+    }
     apps
 }
 
@@ -768,12 +976,26 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
         .map_err(|e| VisionError::Internal(format!("failed launching '{}': {e}", entry.app_id)))?;
 
     let start = Instant::now();
-    let deadline = Duration::from_millis(timeout_ms.max(500));
+    let deadline = Duration::from_millis(timeout_ms.clamp(500, 60_000));
+    let app_lc = entry.app_id.to_ascii_lowercase();
     while start.elapsed() < deadline {
-        if let Ok(wins) = list_windows()
-            && let Some(new_win) = wins.into_iter().find(|w| !existing.contains(&w.window_id))
-        {
-            return Ok(new_win);
+        if let Ok(wins) = list_windows() {
+            if let Some(new_win) = wins
+                .iter()
+                .find(|w| !existing.contains(&w.window_id))
+                .cloned()
+            {
+                return Ok(new_win);
+            }
+            if start.elapsed() >= Duration::from_millis(600)
+                && let Some(focused_match) = wins.into_iter().find(|w| {
+                    w.focused
+                        && (w.app_id.to_ascii_lowercase().contains(&app_lc)
+                            || w.title.to_ascii_lowercase().contains(&app_lc))
+                })
+            {
+                return Ok(focused_match);
+            }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }

@@ -1,17 +1,60 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::Value;
-use shellmind_core::{Result, VisionError};
+use shellmind_core::{MAX_HTTP_BODY_BYTES, Result, VisionError};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use crate::handlers::McpRuntime;
-use crate::protocol::{JsonRpcResponse, dispatch_payload};
+use crate::protocol::{JsonRpcResponse, dispatch_payload_with_session};
 
 /// Maximum concurrent in-flight MCP requests per stdio session.
 const MAX_CONCURRENT_STDIO_REQUESTS: usize = 32;
+
+/// Reads a single `\n`-delimited frame up to `max_bytes`, avoiding unbounded allocation on
+/// malformed lines without a newline and preserving raw bytes so invalid UTF-8 emits `-32700`
+/// rather than crashing the stdio transport loop.
+async fn read_line_bytes_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<std::result::Result<Vec<u8>, usize>>> {
+    let mut out = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() && !oversized {
+                return Ok(None);
+            }
+            return Ok(Some(if oversized { Err(max_bytes) } else { Ok(out) }));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if out.len().saturating_add(pos) <= max_bytes {
+                    out.extend_from_slice(&buf[..pos]);
+                } else {
+                    oversized = true;
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(Some(if oversized { Err(max_bytes) } else { Ok(out) }));
+        }
+        let len = buf.len();
+        if !oversized {
+            if out.len().saturating_add(len) <= max_bytes {
+                out.extend_from_slice(buf);
+            } else {
+                oversized = true;
+                out.clear();
+            }
+        }
+        reader.consume(len);
+    }
+}
 
 /// Runs a non-blocking concurrent in-process JSON-RPC 2.0 MCP server over stdin/stdout.
 /// Slow tool calls (OCR, screen capture, UIA walk) never block fast calls (`ping`, `list_windows`).
@@ -23,7 +66,7 @@ pub async fn run_stdio_in_process(runtime: Arc<McpRuntime>) -> Result<()> {
 
 /// Stream-generic concurrent stdio runner (used by both live stdio and unit tests).
 pub async fn run_stdio_in_process_io<R, W>(
-    reader: R,
+    mut reader: R,
     mut writer: W,
     runtime: Arc<McpRuntime>,
 ) -> Result<()>
@@ -48,9 +91,32 @@ where
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STDIO_REQUESTS));
     let mut in_flight = JoinSet::new();
-    let mut lines = reader.lines();
+    let session_id = Arc::new(format!("stdio-{}", Uuid::new_v4()));
 
-    while let Some(line) = lines.next_line().await? {
+    while let Some(frame) = read_line_bytes_bounded(&mut reader, MAX_HTTP_BODY_BYTES).await? {
+        let raw_bytes = match frame {
+            Ok(b) => b,
+            Err(limit) => {
+                let err = JsonRpcResponse::err(
+                    None,
+                    -32600,
+                    format!("JSON-RPC line exceeds maximum allowed size ({limit} bytes)"),
+                );
+                let out = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+                let _ = tx.send(out).await;
+                continue;
+            }
+        };
+        let line = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = JsonRpcResponse::err(None, -32700, format!("invalid UTF-8 input: {e}"));
+                let out = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+                let _ = tx.send(out).await;
+                continue;
+            }
+        };
+
         let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -71,10 +137,13 @@ where
         })?;
         let rt = runtime.clone();
         let tx_clone = tx.clone();
+        let sid_clone = session_id.clone();
 
         in_flight.spawn(async move {
             let _permit = permit;
-            if let Some(resp) = dispatch_payload(&rt, payload).await {
+            if let Some(resp) =
+                dispatch_payload_with_session(&rt, payload, Some(sid_clone.as_str())).await
+            {
                 let out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                 let _ = tx_clone.send(out).await;
             }
@@ -91,6 +160,21 @@ where
 /// daemon, attaching `Authorization: Bearer`, persisting `Mcp-Session-Id`, and preserving incoming
 /// JSON-RPC `id` on transport errors so clients never stall waiting on uncorrelated requests.
 pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Result<()> {
+    run_stdio_http_proxy_with_reconnect(endpoint_url, bearer_token, || async { None }).await
+}
+
+/// Like [`run_stdio_http_proxy`], with an optional reconnect hook invoked **only** on pure TCP
+/// connect-refused errors (`err.is_connect()`, guaranteeing the daemon never received the request).
+/// The hook may respawn/verify the daemon and return an updated bearer token for one safe retry.
+pub async fn run_stdio_http_proxy_with_reconnect<F, Fut>(
+    endpoint_url: &str,
+    bearer_token: &str,
+    on_connect_error: F,
+) -> Result<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<String>> + Send,
+{
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -112,16 +196,42 @@ pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Res
         }
     });
 
-    let session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Assign a stable per-process session ID upfront so concurrent clients never share @eN refs
+    // even before `initialize` completes (updated if the daemon assigns a canonical ID).
+    let session_id: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new(Some(format!("stdio-{}", Uuid::new_v4()))));
+    let bearer = Arc::new(Mutex::new(format!("Bearer {bearer_token}")));
+    let reconnect = Arc::new(on_connect_error);
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STDIO_REQUESTS));
     let mut in_flight = JoinSet::new();
     let endpoint = Arc::new(endpoint_url.to_string());
-    let bearer = Arc::new(format!("Bearer {bearer_token}"));
 
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
 
-    while let Some(line) = lines.next_line().await? {
+    while let Some(frame) = read_line_bytes_bounded(&mut reader, MAX_HTTP_BODY_BYTES).await? {
+        let raw_bytes = match frame {
+            Ok(b) => b,
+            Err(limit) => {
+                let err = JsonRpcResponse::err(
+                    None,
+                    -32600,
+                    format!("JSON-RPC line exceeds maximum allowed size ({limit} bytes)"),
+                );
+                let out = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+                let _ = tx.send(out).await;
+                continue;
+            }
+        };
+        let line = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = JsonRpcResponse::err(None, -32700, format!("invalid UTF-8 input: {e}"));
+                let out = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+                let _ = tx.send(out).await;
+                continue;
+            }
+        };
+
         let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -138,6 +248,7 @@ pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Res
                 &endpoint,
                 &bearer,
                 &session_id,
+                &reconnect,
                 trimmed,
                 incoming_id,
                 &tx,
@@ -155,6 +266,7 @@ pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Res
         let endpoint_c = endpoint.clone();
         let bearer_c = bearer.clone();
         let sid_c = session_id.clone();
+        let reconnect_c = reconnect.clone();
         let tx_c = tx.clone();
 
         in_flight.spawn(async move {
@@ -164,6 +276,7 @@ pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Res
                 &endpoint_c,
                 &bearer_c,
                 &sid_c,
+                &reconnect_c,
                 trimmed,
                 incoming_id,
                 &tx_c,
@@ -178,32 +291,58 @@ pub async fn run_stdio_http_proxy(endpoint_url: &str, bearer_token: &str) -> Res
     Ok(())
 }
 
-async fn send_proxy_request(
+#[allow(clippy::too_many_arguments)]
+async fn send_proxy_request<F, Fut>(
     client: &reqwest::Client,
     endpoint: &str,
-    bearer_header: &str,
+    bearer_header: &Arc<Mutex<String>>,
     session_id: &Arc<Mutex<Option<String>>>,
+    on_connect_error: &Arc<F>,
     body: String,
     incoming_id: Option<Value>,
     tx: &mpsc::Sender<String>,
-) {
-    let mut req = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .header("Authorization", bearer_header)
-        .body(body);
+) where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Option<String>> + Send,
+{
+    let send_once = |auth_hdr: String, sid_opt: Option<String>, payload: String| {
+        let mut req = client
+            .post(endpoint)
+            .header("Content-Type", "application/json")
+            .header("Authorization", auth_hdr)
+            .body(payload);
+        if let Some(sid) = sid_opt {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        req.send()
+    };
 
+    let current_auth = bearer_header.lock().clone();
     let current_sid = session_id.lock().clone();
-    if let Some(sid) = current_sid {
-        req = req.header("Mcp-Session-Id", sid);
-    }
+    let first_attempt = send_once(current_auth, current_sid.clone(), body.clone()).await;
 
-    match req.send().await {
+    let final_attempt = match first_attempt {
+        Err(ref e) if e.is_connect() => {
+            // Connection refused BEFORE daemon accepted the request: safe to respawn daemon once
+            // and retry without risking duplicate execution of a mutating tool.
+            if let Some(new_token) = (on_connect_error)().await {
+                let updated = format!("Bearer {new_token}");
+                (*bearer_header.lock()).clone_from(&updated);
+                send_once(updated, current_sid, body).await
+            } else {
+                first_attempt
+            }
+        }
+        other => other,
+    };
+
+    match final_attempt {
         Ok(resp) => {
             if let Some(sid) = resp
                 .headers()
                 .get("mcp-session-id")
                 .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
             {
                 *session_id.lock() = Some(sid.to_string());
             }
@@ -212,7 +351,9 @@ async fn send_proxy_request(
             let cleaned = text.trim();
             if !cleaned.is_empty() {
                 let _ = tx.send(cleaned.to_string()).await;
-            } else if !status.is_success() && incoming_id.is_some() {
+            } else if incoming_id.is_some() {
+                // ANY empty body for a request carrying a JSON-RPC `id` (even 202/204) must emit
+                // an explicit JSON-RPC error so the caller never hangs waiting for a reply.
                 let err = JsonRpcResponse::err(
                     incoming_id,
                     -32000,
@@ -223,7 +364,7 @@ async fn send_proxy_request(
             }
         }
         Err(e) => {
-            // Never retry mutating requests blindly; report transport error with original JSON-RPC id.
+            // Never retry timed-out or mid-stream requests blindly; report transport error with original JSON-RPC id.
             let err = JsonRpcResponse::err(
                 incoming_id,
                 -32000,
@@ -310,6 +451,47 @@ mod tests {
         assert!(ids.contains(&Value::from(1)));
         assert!(ids.contains(&Value::from(2)));
         assert!(ids.contains(&Value::from("w3")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stdio_recovers_from_invalid_utf8_line_without_aborting_session() {
+        let base = std::env::temp_dir().join(format!("smv-stdio-utf8-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(&base);
+        paths.ensure_dirs().unwrap();
+        let runtime = Arc::new(McpRuntime::new(
+            Arc::new(MockPlatformBackend::new()),
+            SafetyPolicy::default(),
+            paths,
+            "test-hash".into(),
+        ));
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(br#"{"jsonrpc":"2.0","id":77,"method":"ping","params":{}}"#);
+        raw.push(b'\n');
+
+        let (client_read, server_write) = tokio::io::duplex(16 * 1024);
+        let reader = BufReader::new(&raw[..]);
+        run_stdio_in_process_io(reader, server_write, runtime)
+            .await
+            .unwrap();
+
+        let mut lines = BufReader::new(client_read).lines();
+        let mut saw_parse_error = false;
+        let mut saw_ping_ok = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("error").and_then(|e| e.get("code")) == Some(&Value::from(-32700)) {
+                saw_parse_error = true;
+            }
+            if v.get("id") == Some(&Value::from(77)) && v.get("error").is_none() {
+                saw_ping_ok = true;
+            }
+        }
+        assert!(saw_parse_error, "expected -32700 for invalid UTF-8 line");
+        assert!(saw_ping_ok, "expected session to continue handling ping");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -29,13 +29,14 @@ const K_AX_VALUE_TYPE_CG_SIZE: u32 = 2;
 unsafe extern "C" {
     fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> u8;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
 }
 
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-fn require_accessibility_permission() -> Result<()> {
+pub(crate) fn require_accessibility_permission() -> Result<()> {
     if !is_accessibility_trusted() {
         return Err(VisionError::PermissionDeniedAccessibility {
             message: "macOS Accessibility (TCC) permission not granted".into(),
@@ -259,15 +260,18 @@ pub fn walk_ax_tree(window_id: Option<&str>, options: &A11yWalkOptions) -> Resul
 
     unsafe {
         let app_el = AXUIElementCreateApplication(target_win.pid as i32);
+        let msg_timeout_s = (options.per_call_timeout_ms.clamp(100, 5000) as f32) / 1000.0;
+        let _ = AXUIElementSetMessagingTimeout(app_el, msg_timeout_s);
         enable_electron_accessibility(app_el);
 
         let mut state = WalkState {
             node_count: 0,
             truncated: false,
             timed_out: false,
-            max_depth: options.max_depth,
-            max_nodes: options.max_nodes,
-            deadline: Instant::now() + Duration::from_millis(options.deadline_ms.max(200)),
+            max_depth: options.max_depth.min(64),
+            max_nodes: options.max_nodes.min(100_000),
+            deadline: Instant::now()
+                + Duration::from_millis(options.deadline_ms.clamp(200, 30_000)),
         };
 
         // When a specific window was targeted and matched in AXWindows, root the walk at that
@@ -305,6 +309,7 @@ pub fn invoke_ax_node(
 
     unsafe {
         let app_el = AXUIElementCreateApplication(path.pid as i32);
+        let _ = AXUIElementSetMessagingTimeout(app_el, 2.0);
         enable_electron_accessibility(app_el);
 
         let mut current = if let Some(win_idx) = path.window_index {
@@ -350,7 +355,12 @@ pub fn invoke_ax_node(
             .or_else(|| copy_string_attr(current, "AXDescription"))
             .unwrap_or_default();
 
-        if let Err(err) = RefRegistry::verify_fingerprint(fingerprint, &live_name, live_role) {
+        if let Err(err) = RefRegistry::verify_fingerprint_with_pid(
+            fingerprint,
+            &live_name,
+            live_role,
+            Some(path.pid),
+        ) {
             CFRelease(current.cast());
             return Err(err);
         }

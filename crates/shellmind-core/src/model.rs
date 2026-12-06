@@ -98,6 +98,25 @@ impl A11yRole {
                 | Self::Slider
         )
     }
+
+    /// Returns true if this role represents a structural layout container rather than a leaf control.
+    pub const fn is_container(self) -> bool {
+        matches!(
+            self,
+            Self::Window
+                | Self::Application
+                | Self::Panel
+                | Self::Document
+                | Self::Toolbar
+                | Self::TabList
+                | Self::List
+                | Self::Table
+                | Self::Tree
+                | Self::Dialog
+                | Self::Menu
+                | Self::Unknown
+        )
+    }
 }
 
 /// Normalized accessibility states.
@@ -235,6 +254,9 @@ pub struct UiSnapshot {
     pub transform: CaptureTransform,
     pub elements: Vec<UiElement>,
     pub ocr_blocks: Vec<OcrBlock>,
+    /// Optional SHA-256 digest of the captured pixel buffer for pure-visual change detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_sha256: Option<String>,
     pub truncated: bool,
     pub timed_out: bool,
 }
@@ -442,6 +464,7 @@ mod tests {
             transform: CaptureTransform::identity(1920, 1080),
             elements,
             ocr_blocks: vec![],
+            frame_sha256: None,
             truncated: false,
             timed_out: false,
         };

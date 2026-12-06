@@ -41,6 +41,32 @@ pub async fn list_windows(session: &LinuxSession) -> Result<Vec<WindowInfo>> {
         return Ok(wins);
     }
 
+    // On Wayland without a compositor WM adapter (e.g., GNOME without WindowControl extension, KDE),
+    // query AT-SPI2 FIRST so a single XWayland app never hides native Wayland windows, then merge
+    // any XWayland windows not already represented.
+    if session.wayland_display.is_some() {
+        let mut atspi_wins = list_windows_atspi(session).await.unwrap_or_default();
+        if let Some(display) = session.x11_display.clone() {
+            let x11_res = tokio::task::spawn_blocking(move || list_windows_x11(&display))
+                .await
+                .map_err(|e| VisionError::Internal(format!("X11 window list failed: {e}")))?;
+            if let Ok(x11_wins) = x11_res {
+                for xw in x11_wins {
+                    let already_present = atspi_wins.iter().any(|aw| {
+                        (xw.pid > 0 && aw.pid == xw.pid && aw.title == xw.title)
+                            || (!xw.title.is_empty() && aw.title == xw.title)
+                    });
+                    if !already_present {
+                        atspi_wins.push(xw);
+                    }
+                }
+            }
+        }
+        if !atspi_wins.is_empty() {
+            return Ok(atspi_wins);
+        }
+    }
+
     if let Some(display) = session.x11_display.clone() {
         let x11_res = tokio::task::spawn_blocking(move || list_windows_x11(&display))
             .await
@@ -70,19 +96,23 @@ pub async fn activate_window(session: &LinuxSession, window_id: &str) -> Result<
         let cmd = format!("[con_id={con_id}] focus");
         return sway_run_command(sock, &cmd).await;
     }
+    if window_id.starts_with("atspi://") {
+        return focus_atspi_window(session, window_id).await;
+    }
+    // Check Hyprland BEFORE bare `0x...` XID parsing so Hyprland window addresses are not
+    // misrouted to XWayland X11 ClientMessages.
+    if !window_id.starts_with("x11:")
+        && let Some(sock) = &session.hyprland_socket
+    {
+        let cmd = format!("dispatch focuswindow address:{window_id}");
+        return hyprland_dispatch(sock, &cmd).await;
+    }
     if let Some(xid) = parse_xid(window_id)
         && let Some(display) = session.x11_display.clone()
     {
         return tokio::task::spawn_blocking(move || activate_window_x11(&display, xid))
             .await
             .map_err(|e| VisionError::Internal(format!("X11 activate failed: {e}")))?;
-    }
-    if let Some(sock) = &session.hyprland_socket {
-        let cmd = format!("dispatch focuswindow address:{window_id}");
-        return hyprland_dispatch(sock, &cmd).await;
-    }
-    if window_id.starts_with("atspi://") {
-        return focus_atspi_window(session, window_id).await;
     }
     Err(VisionError::UnsupportedCapability(format!(
         "activate_window not supported for window_id '{window_id}' on {}",
@@ -186,11 +216,20 @@ pub async fn resize_window(
 }
 
 pub async fn close_window(session: &LinuxSession, window_id: &str) -> Result<()> {
+    if let Some(gid) = parse_gnome_id(window_id) {
+        return gnome_ext_close(session, gid).await;
+    }
     if let Some(con_id) = parse_sway_id(window_id)
         && let Some(sock) = &session.sway_socket
     {
         let cmd = format!("[con_id={con_id}] kill");
         return sway_run_command(sock, &cmd).await;
+    }
+    if !window_id.starts_with("x11:")
+        && let Some(sock) = &session.hyprland_socket
+    {
+        let cmd = format!("dispatch closewindow address:{window_id}");
+        return hyprland_dispatch(sock, &cmd).await;
     }
     if let Some(xid) = parse_xid(window_id)
         && let Some(display) = session.x11_display.clone()
@@ -198,10 +237,6 @@ pub async fn close_window(session: &LinuxSession, window_id: &str) -> Result<()>
         return tokio::task::spawn_blocking(move || close_window_x11(&display, xid))
             .await
             .map_err(|e| VisionError::Internal(format!("X11 close failed: {e}")))?;
-    }
-    if let Some(sock) = &session.hyprland_socket {
-        let cmd = format!("dispatch closewindow address:{window_id}");
-        return hyprland_dispatch(sock, &cmd).await;
     }
     Err(VisionError::UnsupportedCapability(format!(
         "close_window not supported for window_id '{window_id}' on {}",
@@ -373,34 +408,68 @@ async fn gnome_ext_resize(session: &LinuxSession, id: u64, w: i32, h: i32) -> Re
     }
 }
 
-/// Pure-Rust `i3-ipc` binary framing for Sway (`b"i3-ipc"` + u32 LE payload len + u32 LE type).
+async fn gnome_ext_close(session: &LinuxSession, id: u64) -> Result<()> {
+    let conn = session.session_dbus().await?;
+    let reply = tokio::time::timeout(
+        Duration::from_millis(1200),
+        conn.call_method(
+            Some(GNOME_WM_DEST),
+            GNOME_WM_PATH,
+            Some(GNOME_WM_DEST),
+            "CloseWindow",
+            &(id,),
+        ),
+    )
+    .await
+    .map_err(|_| VisionError::Timeout("GNOME CloseWindow timed out".into()))?
+    .map_err(|e| {
+        VisionError::UnsupportedCapability(format!("GNOME CloseWindow unavailable: {e}"))
+    })?;
+
+    let (ok, msg): (bool, String) = reply
+        .body()
+        .deserialize()
+        .map_err(|e| VisionError::Internal(format!("GNOME CloseWindow decode: {e}")))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(VisionError::Internal(msg))
+    }
+}
+
+/// Pure-Rust `i3-ipc` binary framing for Sway (`b"i3-ipc"` + u32 LE payload len + u32 LE type)
+/// wrapped in a 3-second IPC timeout so a hung compositor socket never blocks daemon workers.
 pub async fn sway_ipc_request(socket_path: &Path, msg_type: u32, payload: &str) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-    let bytes = payload.as_bytes();
-    let mut frame = Vec::with_capacity(14 + bytes.len());
-    frame.extend_from_slice(b"i3-ipc");
-    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&msg_type.to_le_bytes());
-    frame.extend_from_slice(bytes);
-    stream.write_all(&frame).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        let bytes = payload.as_bytes();
+        let mut frame = Vec::with_capacity(14 + bytes.len());
+        frame.extend_from_slice(b"i3-ipc");
+        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&msg_type.to_le_bytes());
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await?;
 
-    let mut hdr = [0_u8; 14];
-    stream.read_exact(&mut hdr).await?;
-    if &hdr[0..6] != b"i3-ipc" {
-        return Err(VisionError::Internal(
-            "invalid Sway IPC magic header".into(),
-        ));
-    }
-    let resp_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
-    if resp_len > 32 * 1024 * 1024 {
-        return Err(VisionError::Internal(
-            "Sway IPC response exceeded 32 MiB".into(),
-        ));
-    }
-    let mut body = vec![0_u8; resp_len];
-    stream.read_exact(&mut body).await?;
-    String::from_utf8(body).map_err(|e| VisionError::Internal(format!("Sway IPC UTF-8: {e}")))
+        let mut hdr = [0_u8; 14];
+        stream.read_exact(&mut hdr).await?;
+        if &hdr[0..6] != b"i3-ipc" {
+            return Err(VisionError::Internal(
+                "invalid Sway IPC magic header".into(),
+            ));
+        }
+        let resp_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+        if resp_len > 32 * 1024 * 1024 {
+            return Err(VisionError::Internal(
+                "Sway IPC response exceeded 32 MiB".into(),
+            ));
+        }
+        let mut body = vec![0_u8; resp_len];
+        stream.read_exact(&mut body).await?;
+        String::from_utf8(body).map_err(|e| VisionError::Internal(format!("Sway IPC UTF-8: {e}")))
+    })
+    .await
+    .map_err(|_| VisionError::Timeout("Sway IPC request timed out after 3s".into()))?
 }
 
 async fn sway_run_command(socket_path: &Path, cmd: &str) -> Result<()> {
@@ -477,10 +546,15 @@ fn collect_sway_windows(node: &serde_json::Value, out: &mut Vec<WindowInfo>) {
 
 async fn list_windows_hyprland(socket_path: &Path) -> Result<Vec<WindowInfo>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-    stream.write_all(b"j/clients").await?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await?;
+    let raw = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        stream.write_all(b"j/clients").await?;
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await?;
+        Ok::<String, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| VisionError::Timeout("Hyprland IPC j/clients timed out after 3s".into()))??;
 
     let items: Vec<serde_json::Value> = serde_json::from_str(&raw)
         .map_err(|e| VisionError::Internal(format!("Hyprland clients JSON error: {e}")))?;
@@ -515,10 +589,17 @@ async fn list_windows_hyprland(socket_path: &Path) -> Result<Vec<WindowInfo>> {
 
 async fn hyprland_dispatch(socket_path: &Path, command: &str) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-    stream.write_all(command.as_bytes()).await?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).await?;
+    let resp = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        stream.write_all(command.as_bytes()).await?;
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await?;
+        Ok::<String, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| {
+        VisionError::Timeout(format!("Hyprland dispatch '{command}' timed out after 3s"))
+    })??;
     if resp.trim() == "ok" {
         Ok(())
     } else {
@@ -539,6 +620,8 @@ fn list_windows_x11(display: &str) -> Result<Vec<WindowInfo>> {
     let net_wm_name = intern(&conn, b"_NET_WM_NAME")?;
     let utf8_string = intern(&conn, b"UTF8_STRING")?;
     let net_wm_pid = intern(&conn, b"_NET_WM_PID")?;
+    let net_wm_state = intern(&conn, b"_NET_WM_STATE")?;
+    let net_wm_state_hidden = intern(&conn, b"_NET_WM_STATE_HIDDEN")?;
 
     let active_xid = conn
         .get_property(false, root, net_active, AtomEnum::WINDOW, 0, 1)
@@ -620,6 +703,16 @@ fn list_windows_x11(display: &str) -> Result<Vec<WindowInfo>> {
             _ => LogicalRect::new(0.0, 0.0, 0.0, 0.0),
         };
 
+        let minimized = conn
+            .get_property(false, xid, net_wm_state, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| {
+                r.value32()
+                    .map(|mut atoms| atoms.any(|a| a == net_wm_state_hidden))
+            })
+            .unwrap_or(false);
+
         out.push(WindowInfo {
             window_id: format!("x11:0x{xid:x}"),
             id_space: IdSpace::NativeWm,
@@ -627,7 +720,7 @@ fn list_windows_x11(display: &str) -> Result<Vec<WindowInfo>> {
             app_id,
             title,
             focused: xid == active_xid,
-            minimized: false,
+            minimized,
             monitor_id: None,
             bounds,
         });

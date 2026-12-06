@@ -124,7 +124,7 @@ async fn list_monitors_mutter(session: &LinuxSession) -> Result<Vec<MonitorInfo>
     }
 
     let mut out = Vec::new();
-    for (idx, (x, y, scale, _transform, primary, specs, _lprops)) in
+    for (idx, (x, y, scale, transform, primary, specs, _lprops)) in
         logical_monitors.into_iter().enumerate()
     {
         let connector = specs
@@ -141,7 +141,13 @@ async fn list_monitors_mutter(session: &LinuxSession) -> Result<Vec<MonitorInfo>
             },
         );
 
-        let (pw, ph) = phys_dims.get(&connector).copied().unwrap_or((1920, 1080));
+        let (unrot_w, unrot_h) = phys_dims.get(&connector).copied().unwrap_or((1920, 1080));
+        // Mutter transform values 1 (90°), 3 (270°), 5 (flipped-90°), 7 (flipped-270°) swap width & height.
+        let (pw, ph) = if matches!(transform, 1 | 3 | 5 | 7) {
+            (unrot_h, unrot_w)
+        } else {
+            (unrot_w, unrot_h)
+        };
         let dpi = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -166,10 +172,15 @@ async fn list_monitors_mutter(session: &LinuxSession) -> Result<Vec<MonitorInfo>
 
 async fn list_monitors_hyprland(socket_path: &std::path::Path) -> Result<Vec<MonitorInfo>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-    stream.write_all(b"j/monitors").await?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await?;
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        stream.write_all(b"j/monitors").await?;
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await?;
+        Ok::<String, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| VisionError::Timeout("Hyprland IPC j/monitors timed out after 3s".into()))??;
 
     let items: Vec<serde_json::Value> = serde_json::from_str(&raw)
         .map_err(|e| VisionError::Internal(format!("Hyprland monitors JSON error: {e}")))?;
@@ -179,8 +190,14 @@ async fn list_monitors_hyprland(socket_path: &std::path::Path) -> Result<Vec<Mon
         let name = item["name"].as_str().unwrap_or("hypr-mon").to_string();
         let x = item["x"].as_f64().unwrap_or(0.0);
         let y = item["y"].as_f64().unwrap_or(0.0);
-        let pw = item["width"].as_u64().unwrap_or(1920) as u32;
-        let ph = item["height"].as_u64().unwrap_or(1080) as u32;
+        let unrot_w = item["width"].as_u64().unwrap_or(1920) as u32;
+        let unrot_h = item["height"].as_u64().unwrap_or(1080) as u32;
+        let transform = item["transform"].as_u64().unwrap_or(0);
+        let (pw, ph) = if matches!(transform, 1 | 3 | 5 | 7) {
+            (unrot_h, unrot_w)
+        } else {
+            (unrot_w, unrot_h)
+        };
         let scale = item["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
         let focused = item["focused"].as_bool().unwrap_or(idx == 0);
 

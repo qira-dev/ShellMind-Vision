@@ -59,9 +59,9 @@ flowchart TB
 ```text
 ShellMind-Vision/
 ├── Cargo.toml                          # Workspace manifest (Rust 2024 edition, MSRV pinned)
-├── ARCHITECTURE_BLUEPRINT.md           # This document
-├── ROADMAP.md                          # Phased milestones & release matrix
-├── IMPLEMENTATION_PLAN.md              # Sprint-level build & verification plan
+├── docs/BLUEPRINT.md                   # This document
+├── docs/ROADMAP.md                     # Phased milestones & release matrix
+├── docs/PLANNING.md                    # Sprint-level build & verification plan
 ├── crates/
 │   ├── shellmind-core/                 # Domain types, CoordSpace algebra, RefMap, Diff, Safety, Config
 │   ├── shellmind-platform/             # PlatformBackend traits + MockBackend for deterministic testing
@@ -189,8 +189,8 @@ Every tool schema is **auto-generated at compile time from Rust structs via `sch
 | Tool | Purpose |
 | :--- | :--- |
 | `observe_ui` | **Primary agent perception tool.** Captures window/screen in RAM + walks native A11y tree + runs OCR/Icon fusion -> returns compact YAML/JSON tree with `@e1..@eN` refs, optional `diff_since_snapshot_id`, and optional Set-of-Mark preview PNG. |
-| `query_ui` | Semantic selector query across live desktop (`role`, `name`, `text`, `state`, `app_id`, `near_ref`) returning matching `@eN` refs in milliseconds without full-screen OCR when A11y suffices. |
-| `wait_for` | Event-driven / adaptive waiter (`text_appears`, `text_disappears`, `element_appears`, `element_enabled`, `window_opens`, `screen_changes`) with timeout & delta output — eliminates agent polling loops. |
+| `query_ui` | Semantic selector query across live desktop (`window_id`, `role`, `name_contains`, `text_contains`, `focused_only`, `visible_only`, `app_id`, `include_ocr`, `languages`) returning matching `@eN` refs in milliseconds without full-screen OCR when A11y suffices. |
+| `wait_for` | Adaptive waiter (`text_appears`, `text_disappears`, `element_appears`, `window_opens`, `screen_changes`) with timeout & delta output — eliminates agent polling loops. |
 | `get_ui_diff` | Computes structural & textual delta between two `snapshot_id`s (added/removed/changed elements and text regions). |
 
 ### Category B: Semantic & Background Actions (No-Mouse First)

@@ -1,15 +1,25 @@
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use fs2::FileExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shellmind_core::{AppPaths, Result, VisionError, sha256_hex};
+use uuid::Uuid;
 
 use crate::ocr::normalize_lang_code;
 use crate::ocr::onnx_ppocr::{OnnxEngineStatus, OnnxPpOcrEngine};
 
 /// Minimum valid size for a Tesseract `.traineddata` model file (guards against HTML error pages).
 pub const MIN_TRAINEDDATA_BYTES: usize = 10_000;
+
+/// Maximum allowed download size for a single `.traineddata` model (64 MiB).
+pub const MAX_TRAINEDDATA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum allowed download size for a single ONNX PP-OCR artifact (256 MiB).
+pub const MAX_ONNX_MODEL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum number of languages combined automatically in default/auto OCR mode
 /// (prevents accuracy degradation and RAM bloat when many or all 124 languages are installed).
@@ -24,7 +34,7 @@ pub struct LanguageModelSpec {
     pub display_name: String,
     pub filename: String,
     pub url: String,
-    /// Optional pinned SHA-256 hex digest (when present, download MUST match verbatim).
+    /// Pinned SHA-256 hex digest (downloads and pre-existing files MUST match verbatim).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
@@ -40,149 +50,650 @@ pub struct LanguageStatus {
     pub models_dir: String,
 }
 
-/// Complete allowlisted Tesseract `tessdata_fast` 4.1.0 catalog (124 ISO-639-2/script models).
+/// Complete allowlisted Tesseract `tessdata_fast` 4.1.0 catalog (124 ISO-639-2/script models),
+/// every entry pinned to its verified SHA-256 checksum from tag `4.1.0`.
 pub fn allowlisted_languages() -> Vec<LanguageModelSpec> {
     let base = "https://github.com/tesseract-ocr/tessdata_fast/raw/4.1.0";
-    let entries: &[(&str, &str)] = &[
-        ("afr", "Afrikaans"),
-        ("amh", "Amharic"),
-        ("ara", "Arabic"),
-        ("asm", "Assamese"),
-        ("aze", "Azerbaijani"),
-        ("aze_cyrl", "Azerbaijani (Cyrillic)"),
-        ("bel", "Belarusian"),
-        ("ben", "Bengali"),
-        ("bod", "Tibetan"),
-        ("bos", "Bosnian"),
-        ("bre", "Breton"),
-        ("bul", "Bulgarian"),
-        ("cat", "Catalan"),
-        ("ceb", "Cebuano"),
-        ("ces", "Czech"),
-        ("chi_sim", "Chinese (Simplified)"),
-        ("chi_sim_vert", "Chinese (Simplified, Vertical)"),
-        ("chi_tra", "Chinese (Traditional)"),
-        ("chi_tra_vert", "Chinese (Traditional, Vertical)"),
-        ("chr", "Cherokee"),
-        ("cos", "Corsican"),
-        ("cym", "Welsh"),
-        ("dan", "Danish"),
-        ("deu", "German"),
-        ("div", "Dhivehi"),
-        ("dzo", "Dzongkha"),
-        ("ell", "Greek"),
-        ("eng", "English"),
-        ("enm", "English (Middle)"),
-        ("epo", "Esperanto"),
-        ("est", "Estonian"),
-        ("eus", "Basque"),
-        ("fao", "Faroese"),
-        ("fas", "Persian"),
-        ("fil", "Filipino"),
-        ("fin", "Finnish"),
-        ("fra", "French"),
-        ("frk", "German (Fraktur)"),
-        ("frm", "French (Middle)"),
-        ("fry", "Western Frisian"),
-        ("gla", "Scottish Gaelic"),
-        ("gle", "Irish"),
-        ("glg", "Galician"),
-        ("grc", "Greek (Ancient)"),
-        ("guj", "Gujarati"),
-        ("hat", "Haitian Creole"),
-        ("heb", "Hebrew"),
-        ("hin", "Hindi"),
-        ("hrv", "Croatian"),
-        ("hun", "Hungarian"),
-        ("hye", "Armenian"),
-        ("iku", "Inuktitut"),
-        ("ind", "Indonesian"),
-        ("isl", "Icelandic"),
-        ("ita", "Italian"),
-        ("ita_old", "Italian (Old)"),
-        ("jav", "Javanese"),
-        ("jpn", "Japanese"),
-        ("jpn_vert", "Japanese (Vertical)"),
-        ("kan", "Kannada"),
-        ("kat", "Georgian"),
-        ("kat_old", "Georgian (Old)"),
-        ("kaz", "Kazakh"),
-        ("khm", "Khmer"),
-        ("kir", "Kyrgyz"),
-        ("kmr", "Kurmanji Kurdish"),
-        ("kor", "Korean"),
-        ("kor_vert", "Korean (Vertical)"),
-        ("lao", "Lao"),
-        ("lat", "Latin"),
-        ("lav", "Latvian"),
-        ("lit", "Lithuanian"),
-        ("ltz", "Luxembourgish"),
-        ("mal", "Malayalam"),
-        ("mar", "Marathi"),
-        ("mkd", "Macedonian"),
-        ("mlt", "Maltese"),
-        ("mon", "Mongolian"),
-        ("mri", "Maori"),
-        ("msa", "Malay"),
-        ("mya", "Burmese"),
-        ("nep", "Nepali"),
-        ("nld", "Dutch"),
-        ("nor", "Norwegian"),
-        ("oci", "Occitan"),
-        ("ori", "Odia"),
-        ("osd", "Orientation & Script Detection"),
-        ("pan", "Punjabi"),
-        ("pol", "Polish"),
-        ("por", "Portuguese"),
-        ("pus", "Pashto"),
-        ("que", "Quechua"),
-        ("ron", "Romanian"),
-        ("rus", "Russian"),
-        ("san", "Sanskrit"),
-        ("sin", "Sinhala"),
-        ("slk", "Slovak"),
-        ("slv", "Slovenian"),
-        ("snd", "Sindhi"),
-        ("spa", "Spanish"),
-        ("spa_old", "Spanish (Old)"),
-        ("sqi", "Albanian"),
-        ("srp", "Serbian"),
-        ("srp_latn", "Serbian (Latin)"),
-        ("sun", "Sundanese"),
-        ("swa", "Swahili"),
-        ("swe", "Swedish"),
-        ("syr", "Syriac"),
-        ("tam", "Tamil"),
-        ("tat", "Tatar"),
-        ("tel", "Telugu"),
-        ("tgk", "Tajik"),
-        ("tha", "Thai"),
-        ("tir", "Tigrinya"),
-        ("ton", "Tongan"),
-        ("tur", "Turkish"),
-        ("uig", "Uyghur"),
-        ("ukr", "Ukrainian"),
-        ("urd", "Urdu"),
-        ("uzb", "Uzbek"),
-        ("uzb_cyrl", "Uzbek (Cyrillic)"),
-        ("vie", "Vietnamese"),
-        ("yid", "Yiddish"),
-        ("yor", "Yoruba"),
+    let entries: &[(&str, &str, &str)] = &[
+        (
+            "afr",
+            "Afrikaans",
+            "126d480bfae95be2a911ed4916465e27bde75fea2da631e21b96762e5f239646",
+        ),
+        (
+            "amh",
+            "Amharic",
+            "3ec3311833a108e07d58a1152b00c0cf1848752e4f85769d46e8ca2b718a2ccc",
+        ),
+        (
+            "ara",
+            "Arabic",
+            "e3206d3dc87fd50c24a0fb9f01838615911d25168f4e64415244b67d2bb3e729",
+        ),
+        (
+            "asm",
+            "Assamese",
+            "299c7f6135ac72ca4820d4c39e3cf65b32b24127fc78c4938d11153adbb9fa77",
+        ),
+        (
+            "aze",
+            "Azerbaijani",
+            "a365310848aecb739f19369cb3831d4660fcd9345d798e91a3042455f9ccc9f0",
+        ),
+        (
+            "aze_cyrl",
+            "Azerbaijani (Cyrillic)",
+            "2e96ab67817819e14a3a2d6250261130457c8e78dde3077841ab391fe003551c",
+        ),
+        (
+            "bel",
+            "Belarusian",
+            "9c6668a0b202f3dcfe074b64620d108e1902ca7498a40b5a11b4a3da6112d58f",
+        ),
+        (
+            "ben",
+            "Bengali",
+            "31163084c279aaebd376216f0c3d5c17ad4b5fee8db49dae79c20000b5de5964",
+        ),
+        (
+            "bod",
+            "Tibetan",
+            "1aab1db8dae337dfc8fa0f94a1c137c47e4c7857c3e6b30093ec726cef912a0b",
+        ),
+        (
+            "bos",
+            "Bosnian",
+            "6cc8cc87cf1afbfa6a41febb725dbadb14bed96a46685906440a6eb8a7892f04",
+        ),
+        (
+            "bre",
+            "Breton",
+            "db8b31f76b986d63b82dfff9e84e252bf5f7dc53d9128167aaab18b3ec96dd49",
+        ),
+        (
+            "bul",
+            "Bulgarian",
+            "aebc9b0fcc8cfaf8a9f38a02bb7b85052bd850744696a2c11cf0081820e5b21e",
+        ),
+        (
+            "cat",
+            "Catalan",
+            "250db73cd5b380d2798581295dc12f20d0828cdb335a65d833d12dfdbf57117d",
+        ),
+        (
+            "ceb",
+            "Cebuano",
+            "346a39de801495c93ece6656d018d7d19d298af7db42d82ebae99dfe8ee14961",
+        ),
+        (
+            "ces",
+            "Czech",
+            "934bcaf97ef3348413263331131c9fa7f55f30db333c711929c124fb635f7e1b",
+        ),
+        (
+            "chi_sim",
+            "Chinese (Simplified)",
+            "a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730",
+        ),
+        (
+            "chi_sim_vert",
+            "Chinese (Simplified, Vertical)",
+            "20590de84725bab69cde93bd6e8ed360a13cc5421a7e7364ddeb93e9af53d6da",
+        ),
+        (
+            "chi_tra",
+            "Chinese (Traditional)",
+            "529c5b5797d64b126065cd55f2bb4c7fd7b15790798091b1ff259941a829330b",
+        ),
+        (
+            "chi_tra_vert",
+            "Chinese (Traditional, Vertical)",
+            "1df02a4b210e5c217b783819538b63e9dfe6904e2b5e53b62664f1b9f7a989d0",
+        ),
+        (
+            "chr",
+            "Cherokee",
+            "a4da60d844ebb9dbaeb8843a92290083c1fd275b167fc9c9686d790ccd311fab",
+        ),
+        (
+            "cos",
+            "Corsican",
+            "018952d1b4b3d4fd6ee5ebbacf90603c9cef6221951359937c274fe1f190f8d3",
+        ),
+        (
+            "cym",
+            "Welsh",
+            "7f6ee3374749645a7c92dfe773f5c3d6492194d371712ecfd775edc53c363fb4",
+        ),
+        (
+            "dan",
+            "Danish",
+            "acb1fd074487a31d1294fcdfd7d7c673467ffd8aeacb2ccd61ebcbf04eb4e2fa",
+        ),
+        (
+            "deu",
+            "German",
+            "19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d",
+        ),
+        (
+            "div",
+            "Dhivehi",
+            "06051412588963b34b663cc59a468dbf10753329f015ccd574ee711e8c6b84c3",
+        ),
+        (
+            "dzo",
+            "Dzongkha",
+            "364d244fad3f8d4438c9f7ee7642b9b876a4620cf76c0115619b979d6bfef1fa",
+        ),
+        (
+            "ell",
+            "Greek",
+            "4fba8a0b461038d51f1c20d043d4f2ac38c4e778f1b90830847f7bd8fa3ba726",
+        ),
+        (
+            "eng",
+            "English",
+            "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+        ),
+        (
+            "enm",
+            "English (Middle)",
+            "d312ab5aafc9f99a78082c75e035b0873d2da6cb6d95cde03e219c1b26750034",
+        ),
+        (
+            "epo",
+            "Esperanto",
+            "71181a6a07af3812aeedfa1aa993623424f4b8a6aac3e271b36ec11774e674d9",
+        ),
+        (
+            "est",
+            "Estonian",
+            "515d4a773682b286369511e83fe412bcff16a92a886f99c761c1d760a7e30456",
+        ),
+        (
+            "eus",
+            "Basque",
+            "40e7418296c355d9fd9ca843d115c51e740089e576e887443e61704823cd6624",
+        ),
+        (
+            "fao",
+            "Faroese",
+            "0ed46203c283c952b7de0530d1c6e6ac9a25a79773fb89cadd149275ffea9a80",
+        ),
+        (
+            "fas",
+            "Persian",
+            "db1c0a91208aff00d3cf1ed2c1d23f76419afd5f024688b4f71adc3f2ce4a505",
+        ),
+        (
+            "fil",
+            "Filipino",
+            "2b17f68014ab44b88b5e2334ebcd0ce0090d9af7c6fbef6fab22e0bbd9a934dd",
+        ),
+        (
+            "fin",
+            "Finnish",
+            "61a04cd62b507c3d9ae0e1cda399e6715ebf49dea9df47897c8acdcd3bd3e13c",
+        ),
+        (
+            "fra",
+            "French",
+            "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca",
+        ),
+        (
+            "frk",
+            "German (Fraktur)",
+            "7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1",
+        ),
+        (
+            "frm",
+            "French (Middle)",
+            "3fe6eed7108136a85dbbf53baf23d9fb435afe1262323f5fba7711b6c6048728",
+        ),
+        (
+            "fry",
+            "Western Frisian",
+            "7c9dbc47ef3848e33b623d1b927dd4d998ed39ff750fbc0f14aeb0f627b5da15",
+        ),
+        (
+            "gla",
+            "Scottish Gaelic",
+            "cb7b206d9f56b601d1666683ea8a516c8bb9c04362dbb874fc9665b339b72adf",
+        ),
+        (
+            "gle",
+            "Irish",
+            "2fe9ba6119aac7e2a20d6cfb69ed91afe9520f41bc7e3a903f84280f2663858d",
+        ),
+        (
+            "glg",
+            "Galician",
+            "7947619c5544d86849f563bd737ad90dbea9f5319fbd838c4747a7a1cd40b260",
+        ),
+        (
+            "grc",
+            "Greek (Ancient)",
+            "57b735557eeb67503803cf9f99786dd0b62417931352601952a0b1a23b6c4759",
+        ),
+        (
+            "guj",
+            "Gujarati",
+            "fa69658614b4946a9afae8853d67e0689838803dfa3d12c2e35ec53ee6f8df34",
+        ),
+        (
+            "hat",
+            "Haitian Creole",
+            "842e489a0e0eb12c72b5cb12e9e6624aae5928de1d097d76445474c263ce8b5a",
+        ),
+        (
+            "heb",
+            "Hebrew",
+            "11f9e43ab227f786352a50f75c94c2e9906f1baba86d93276da19da7ce0904db",
+        ),
+        (
+            "hin",
+            "Hindi",
+            "4c73ffc59d497c186b19d1e90f5d721d678ea6b2e277b719bee4e2af12271825",
+        ),
+        (
+            "hrv",
+            "Croatian",
+            "9e515d9832ce259dbab550b1cc6b998f8b929faf2edacaaca981b05adb130571",
+        ),
+        (
+            "hun",
+            "Hungarian",
+            "35067e7cfe102dcdc953f9a758fdfaa6296b17a1ee6d874ee780fa306430b9fb",
+        ),
+        (
+            "hye",
+            "Armenian",
+            "b701d0d95799a716143dedb0197504e56f27a1bb133d6607ff5778c6988cb67c",
+        ),
+        (
+            "iku",
+            "Inuktitut",
+            "81ef16ee0fa0a3548c8a2d1ff10786e3278b6720e51cefd9a81a506f52660223",
+        ),
+        (
+            "ind",
+            "Indonesian",
+            "69786901da87ab8766c1ea7fbb10b28f2110c14da3f6c8f2735df131fba95d88",
+        ),
+        (
+            "isl",
+            "Icelandic",
+            "5ec828c363f3f0062c3caf08216677cf5f3c0c981b05fab445123a16b98f10a9",
+        ),
+        (
+            "ita",
+            "Italian",
+            "b8f89e1e785118dac4d51ae042c029a64edb5c3ee42ef73027a6d412748d8827",
+        ),
+        (
+            "ita_old",
+            "Italian (Old)",
+            "ee85de25acf70d5eeefdb3012424814a18ab368183099cc2c3f2fe2d3dce3b02",
+        ),
+        (
+            "jav",
+            "Javanese",
+            "46107b6bed3bf2d9617e5e192e52524e368242543fead1a7175c363dddd400f2",
+        ),
+        (
+            "jpn",
+            "Japanese",
+            "1f5de9236d2e85f5fdf4b3c500f2d4926f8d9449f28f5394472d9e8d83b91b4d",
+        ),
+        (
+            "jpn_vert",
+            "Japanese (Vertical)",
+            "bf1e2640954691797e2dc14f38533e601b59ee37958698ae0f0b81dc6f09c71b",
+        ),
+        (
+            "kan",
+            "Kannada",
+            "bd31e6b6ae93271e3bcf5383d306d8eefbb91542937cd6d735a5930c970e61d8",
+        ),
+        (
+            "kat",
+            "Georgian",
+            "557abb6f1c68bc1b286f1bdd00bb6b82f85a427a91899807dab6c2f6c7986731",
+        ),
+        (
+            "kat_old",
+            "Georgian (Old)",
+            "7b77290303d5d88db6adc5b679d1eb876e3c62f64c8999e919bcb4608af379bc",
+        ),
+        (
+            "kaz",
+            "Kazakh",
+            "fcc01eed3815a42b9c6321c4c9d3606f39b166cbf95ade98b7d8d12063eae53d",
+        ),
+        (
+            "khm",
+            "Khmer",
+            "47f110575341b322052f3becbefee61a3ecf1ef549352b5d4d33d28afe30d099",
+        ),
+        (
+            "kir",
+            "Kyrgyz",
+            "9777956300900b528d26932cf80693f95e75143433fb851d567194bcc38a31ae",
+        ),
+        (
+            "kmr",
+            "Kurmanji Kurdish",
+            "a3ef2daa828399ca8d6ae69edfa21ed21aa5abb3f868e2024d3235406312e7b6",
+        ),
+        (
+            "kor",
+            "Korean",
+            "6b85e11d9bbf07863b97b3523b1b112844c43e713df8b66418a081fd1060b3b2",
+        ),
+        (
+            "kor_vert",
+            "Korean (Vertical)",
+            "c28f19dee36927baba5215fb793a3c00fff3ef2cfbcaa100122401d8f4374869",
+        ),
+        (
+            "lao",
+            "Lao",
+            "20124962e93e68121e02c49a949d1f9df5db87dd62e5e4aa578362ca532444f8",
+        ),
+        (
+            "lat",
+            "Latin",
+            "3859d8ba60404f4b79830622625bbc76fb4ee2808eac1ad360ffa77f0a533328",
+        ),
+        (
+            "lav",
+            "Latvian",
+            "7d9eaf22254b381f18b806cd6cb647862a397a7221adbce3e22cc421793a8847",
+        ),
+        (
+            "lit",
+            "Lithuanian",
+            "1e383df5b055583bc01cb5764ecdf74c540753f2cb3f8205e7105361da4bc989",
+        ),
+        (
+            "ltz",
+            "Luxembourgish",
+            "5516a78efa30c050da7eb0727fec3de59670c19735c00678a67fdad98e4b3ec1",
+        ),
+        (
+            "mal",
+            "Malayalam",
+            "bd05cbf1b197e7810d2903419aedb06f9ef77bfedf50b358673c1d18d707cdb4",
+        ),
+        (
+            "mar",
+            "Marathi",
+            "0ba3f2d116972e72fe9e176bc84c38e81dfb6670f4ed1f7f6c8e16a27da7cb61",
+        ),
+        (
+            "mkd",
+            "Macedonian",
+            "58622bf154830fa62103359938564aeb8112b929759e22a48224f3ecfaac34c6",
+        ),
+        (
+            "mlt",
+            "Maltese",
+            "3040b443d5d49e4183da0eaaf58d1033c3a616153d35d2342a56777f9bbb31c7",
+        ),
+        (
+            "mon",
+            "Mongolian",
+            "a151a3806d61ac43619cd383896d551ba5c3b07388ffec6fc83c8c604d677570",
+        ),
+        (
+            "mri",
+            "Maori",
+            "8552be985e8fa0210d6d815d736151d645089b590a56f2d92391fb864e8bf9c9",
+        ),
+        (
+            "msa",
+            "Malay",
+            "e41a3e5febfec50c90371eb1cbb17a48b10cad387900e3420b1f134c1b766cba",
+        ),
+        (
+            "mya",
+            "Burmese",
+            "02aa6c25cfe9e583fa7b5d4131eac948f962308983f0f397df077dea58212b03",
+        ),
+        (
+            "nep",
+            "Nepali",
+            "280ba9450b4f21afbf5985e0de87857b75a972577c50ef0603c141ddde4f1cb8",
+        ),
+        (
+            "nld",
+            "Dutch",
+            "ced0e5e046a84c908a6aa7accbef9a232c4a5d9a8276691b81c6ee64d02963f6",
+        ),
+        (
+            "nor",
+            "Norwegian",
+            "0451eb4f8049ae78196806bf878a389a2f40f1386fe038568cf4441226ba6ef2",
+        ),
+        (
+            "oci",
+            "Occitan",
+            "747b9be4c5b80b4c730ce4f426a3b85060a1bb0de54cd566fcbdcb7f407940c9",
+        ),
+        (
+            "ori",
+            "Odia",
+            "36f3135e61d501a3acfad41f5fe60b8e791274fff4c5375c969fdcca980cdbac",
+        ),
+        (
+            "osd",
+            "Orientation & Script Detection",
+            "9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff",
+        ),
+        (
+            "pan",
+            "Punjabi",
+            "1ec0907fc3534065ea9ae190c6bb7ec9e5c74fd9d2fa996aaec7407f11ad8131",
+        ),
+        (
+            "pol",
+            "Polish",
+            "c4476cdbc0e33d898d32345122b7be1cbf85ace15f920f06c7714756e1ef79b2",
+        ),
+        (
+            "por",
+            "Portuguese",
+            "c4932b937207a9514b7514d518b931a99938c02a28a5a5a553f8599ed58b7deb",
+        ),
+        (
+            "pus",
+            "Pashto",
+            "f15550bfe3a20ca781cf5afb7b2af6ee769c6521cf4bb990848e72856b484600",
+        ),
+        (
+            "que",
+            "Quechua",
+            "9a3f78b010254ae237a7ca89e65e6d0c349221e437ac1575df1877e63a76bf57",
+        ),
+        (
+            "ron",
+            "Romanian",
+            "9adfde6b51ba4b97efd10ea37c3070fd3fc2bad7815e81f5c3c198cd96216cc9",
+        ),
+        (
+            "rus",
+            "Russian",
+            "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225",
+        ),
+        (
+            "san",
+            "Sanskrit",
+            "a399958921c64e7d2319369ade1e74b4db2577744ac5bfeabd16663cf743b91c",
+        ),
+        (
+            "sin",
+            "Sinhala",
+            "bc75c6df2375a30c9f7e759fa7d4b58ae3ecf9ce72668a702d01acb13e551422",
+        ),
+        (
+            "slk",
+            "Slovak",
+            "fbcc400a9c74c6a13d922fcb1211b655d1b165387b675ed75cd2dbd756b974a5",
+        ),
+        (
+            "slv",
+            "Slovenian",
+            "b937632c17ce5fdf20535d25feec044da10a0c4c8234f4302d5606fd671cf60d",
+        ),
+        (
+            "snd",
+            "Sindhi",
+            "f25cae3b325b0a6dc4dd5d8aeb3ac40b129a18bdd92666317022ee198f7878a7",
+        ),
+        (
+            "spa",
+            "Spanish",
+            "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464",
+        ),
+        (
+            "spa_old",
+            "Spanish (Old)",
+            "11d89a6763ff134ef8f7e41b995974d36fba5d1a807156d3202d7bf991bb1823",
+        ),
+        (
+            "sqi",
+            "Albanian",
+            "1d89621d9afe8ddf35b403ecf8951edea52c3a960d241f287b1a7b2c5ba8daac",
+        ),
+        (
+            "srp",
+            "Serbian",
+            "aa41ae3d9cc705e60d398ab38a5c3cc8b772c0d420c7d4f0859beb13d0e321b6",
+        ),
+        (
+            "srp_latn",
+            "Serbian (Latin)",
+            "54b2e001bd8a336bdffc249c1487b8b7cb712f0a031f2551930ba050ebefa2a0",
+        ),
+        (
+            "sun",
+            "Sundanese",
+            "fa939213b005b3477a1032b7222f63cd0b0ac486f83fd9554caf653d6e6c6ffe",
+        ),
+        (
+            "swa",
+            "Swahili",
+            "395439d1ec308535066cbaea9b15e0e4cc81f8609170af76ab7e7e8d3ec42f3e",
+        ),
+        (
+            "swe",
+            "Swedish",
+            "f7304988d41f833efebcc2d529df54b1903ecebbc3da1faabd19a0fddd4fe586",
+        ),
+        (
+            "syr",
+            "Syriac",
+            "7435b43466da8343619bdc43c4da8dc8581f21aab3337fa1bd22ed8a8c10af04",
+        ),
+        (
+            "tam",
+            "Tamil",
+            "d02fbec24be4b07e32e80d0ccfc3b6b67a3c5d61c9d0a7c8532677990912c6ec",
+        ),
+        (
+            "tat",
+            "Tatar",
+            "7ad946d753f4b9688e4e4bcf525a931f486da4aaa9020e32b6a7262718bdf093",
+        ),
+        (
+            "tel",
+            "Telugu",
+            "d10691fddd5b67802e1c12800ebb321d3b8bcd8d24a2ac3ff206f93188c04ab5",
+        ),
+        (
+            "tgk",
+            "Tajik",
+            "7b32ed1374649b9b44b9a20ed07f1e86c1e1004c3bd11ce182496a47a18cb321",
+        ),
+        (
+            "tha",
+            "Thai",
+            "294227cc2d1292b0acb28d61d4115c88252b96d466ca90b417cf4cf0c67bf07c",
+        ),
+        (
+            "tir",
+            "Tigrinya",
+            "73d7430c22a062b061f603a2c1d70c4ea4aa092f7a932a97921926e15b4fdb3d",
+        ),
+        (
+            "ton",
+            "Tongan",
+            "23d36448a3c59499da59502419ffcaa279056fa369a0fa2c798e066321d01bd1",
+        ),
+        (
+            "tur",
+            "Turkish",
+            "7393381111e1152420fc4092cb44eef4237580d21b92bf30d7d221aad192c6b7",
+        ),
+        (
+            "uig",
+            "Uyghur",
+            "163b360268c39fc69e0c0dc9299c06dfe7a6c51ef8f33766da75022217b69b22",
+        ),
+        (
+            "ukr",
+            "Ukrainian",
+            "d59e53e2bded32f4445f124b4b00240fcac7e8044c003ab822ccb94f0b3db59b",
+        ),
+        (
+            "urd",
+            "Urdu",
+            "62e8250ce2a994106e313a82e26a516a39e2cf159d0ce3c5b5008387fd0d555f",
+        ),
+        (
+            "uzb",
+            "Uzbek",
+            "0e39021eefe692906b50d9bd22e580fa57fe43fa35db6846ad8b6369ddc21ea8",
+        ),
+        (
+            "uzb_cyrl",
+            "Uzbek (Cyrillic)",
+            "a2fe0b3f0eb4a5e46252470160ad51cc5f3c4c0f390ba67d1911beb0dbe80cc8",
+        ),
+        (
+            "vie",
+            "Vietnamese",
+            "79df64caf7bcfb2a27df5042ecb6121e196eada34da774956995747636d5bfa1",
+        ),
+        (
+            "yid",
+            "Yiddish",
+            "f9a3d74076460a505dc0c6b59a0f5bd1108c6436d570954223b3695988d1666d",
+        ),
+        (
+            "yor",
+            "Yoruba",
+            "17ab3855f1ba9056183759a84e4c11cebf417a7d3c8c2cdcc37537d7fbffba3d",
+        ),
     ];
     entries
         .iter()
-        .map(|&(code, name)| LanguageModelSpec {
+        .map(|&(code, name, sha)| LanguageModelSpec {
             code: code.into(),
             display_name: name.into(),
             filename: format!("{code}.traineddata"),
             url: format!("{base}/{code}.traineddata"),
-            sha256: None,
+            sha256: Some(sha.into()),
         })
         .collect()
 }
 
-/// Lists all valid (non-corrupt, `>= 10_000` bytes) `.traineddata` language codes in `models_dir`.
+/// Lists all valid (non-corrupt, `>= 10_000` bytes, allowlisted) `.traineddata` codes in `models_dir`.
 pub fn list_installed_languages(models_dir: &Path) -> Vec<String> {
+    let allowed: HashSet<String> = allowlisted_languages()
+        .into_iter()
+        .map(|s| s.code)
+        .collect();
     let mut langs = Vec::new();
     if let Ok(entries) = fs::read_dir(models_dir) {
         for entry in entries.flatten() {
@@ -192,6 +703,7 @@ pub fn list_installed_languages(models_dir: &Path) -> Vec<String> {
                     .metadata()
                     .is_ok_and(|m| m.is_file() && m.len() >= MIN_TRAINEDDATA_BYTES as u64)
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && allowed.contains(stem)
             {
                 langs.push(stem.to_string());
             }
@@ -236,15 +748,87 @@ fn load_persisted_active_languages(state_dir: &Path) -> Option<Vec<String>> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| VisionError::InvalidInput("target path has no parent directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = parent.join(format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(VisionError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VisionError::Io(err));
+    }
+    Ok(())
+}
+
+async fn download_bytes_bounded(
+    mut resp: reqwest::Response,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "download '{label}' Content-Length {cl} bytes exceeds maximum {max_bytes} bytes"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl.min(max_bytes as u64)).ok())
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        VisionError::OcrEngineFailed(format!("failed reading '{label}' stream: {e}"))
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(VisionError::PayloadTooLarge(format!(
+                "download '{label}' exceeded maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn acquire_models_lock(models_dir: &Path) -> Result<File> {
+    fs::create_dir_all(models_dir)?;
+    let lock_path = models_dir.join(".install.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    file.lock_exclusive()
+        .map_err(|e| VisionError::Internal(format!("failed acquiring model install lock: {e}")))?;
+    Ok(file)
+}
+
 fn save_persisted_active_languages(state_dir: &Path, langs: &[String]) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let path = active_file_path(state_dir);
-    let tmp = state_dir.join(format!("{ACTIVE_LANGUAGES_FILENAME}.tmp"));
     let json = serde_json::to_string_pretty(langs)
         .map_err(|e| VisionError::Internal(format!("serialize active languages failed: {e}")))?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    atomic_write_bytes(&path, json.as_bytes())
 }
 
 /// Computes the active automatic language combo for OCR when no explicit `languages` are passed:
@@ -356,13 +940,11 @@ fn compute_next_active_combo(
     next
 }
 
-/// Attempts to copy a valid system `eng.traineddata` into `models_dir` before falling back to HTTPS.
-fn try_copy_system_eng(models_dir: &Path) -> bool {
+/// Attempts to copy a valid system `eng.traineddata` into `models_dir` ONLY if its SHA-256
+/// matches the pinned `tessdata_fast` 4.1.0 checksum (otherwise downloads verified upstream model).
+fn try_copy_system_eng(models_dir: &Path, expected_sha: Option<&str>) -> bool {
     let dest = models_dir.join("eng.traineddata");
-    if dest
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() >= MIN_TRAINEDDATA_BYTES as u64)
-    {
+    if dest.is_file() && verify_existing_file_sha(&dest, expected_sha) {
         return true;
     }
     let system_candidates = [
@@ -374,18 +956,31 @@ fn try_copy_system_eng(models_dir: &Path) -> bool {
     ];
     for candidate in system_candidates {
         let src = Path::new(candidate);
-        if src
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() >= MIN_TRAINEDDATA_BYTES as u64)
+        if src.is_file()
+            && verify_existing_file_sha(src, expected_sha)
+            && let Ok(bytes) = fs::read(src)
+            && atomic_write_bytes(&dest, &bytes).is_ok()
         {
-            let tmp = dest.with_extension("traineddata.tmp");
-            if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, &dest).is_ok() {
-                return true;
-            }
-            let _ = fs::remove_file(&tmp);
+            return true;
         }
     }
     false
+}
+
+fn verify_existing_file_sha(path: &Path, expected_sha: Option<&str>) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_TRAINEDDATA_BYTES as u64 {
+        return false;
+    }
+    let Some(expected) = expected_sha else {
+        return true;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    sha256_hex(&bytes).eq_ignore_ascii_case(expected)
 }
 
 /// Ensures requested allowlisted language models exist in `models_dir`, ensures companion
@@ -438,13 +1033,23 @@ pub async fn ensure_languages_with_state(
         }
     }
 
+    // Serialize concurrent installs across subagents/terminals using an exclusive file lock.
+    let _install_lock = acquire_models_lock(models_dir)?;
+
     // Companion `eng.traineddata` invariant: whenever any non-English model is provisioned,
     // make sure `eng.traineddata` is also available in `models_dir` so combined `ben+eng` with
     // `TESSDATA_PREFIX=models_dir` never fails due to a missing `eng.traineddata`.
+    let eng_expected_sha = catalog
+        .iter()
+        .find(|s| s.code == "eng")
+        .and_then(|s| s.sha256.as_deref());
     let has_non_eng = expanded
         .iter()
         .any(|c| c != "eng" && c != "osd" && c != "equ");
-    if has_non_eng && !try_copy_system_eng(models_dir) && !expanded.iter().any(|c| c == "eng") {
+    if has_non_eng
+        && !try_copy_system_eng(models_dir, eng_expected_sha)
+        && !expanded.iter().any(|c| c == "eng")
+    {
         expanded.push("eng".to_string());
     }
 
@@ -461,10 +1066,7 @@ pub async fn ensure_languages_with_state(
         };
 
         let dest = models_dir.join(&spec.filename);
-        if dest
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() >= MIN_TRAINEDDATA_BYTES as u64)
-        {
+        if verify_existing_file_sha(&dest, spec.sha256.as_deref()) {
             continue;
         }
 
@@ -478,9 +1080,7 @@ pub async fn ensure_languages_with_state(
                 resp.status()
             )));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            VisionError::OcrEngineFailed(format!("failed reading model stream: {e}"))
-        })?;
+        let bytes = download_bytes_bounded(resp, &spec.filename, MAX_TRAINEDDATA_BYTES).await?;
 
         if bytes.len() < MIN_TRAINEDDATA_BYTES {
             return Err(VisionError::OcrEngineFailed(format!(
@@ -501,13 +1101,14 @@ pub async fn ensure_languages_with_state(
             )));
         }
 
-        let tmp = dest.with_extension("traineddata.tmp");
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, &dest)?;
+        atomic_write_bytes(&dest, &bytes)?;
 
-        // Persist SHA-256 verification receipt alongside the installed model.
+        // Persist SHA-256 verification receipt alongside the verified model.
         let sha_path = models_dir.join(format!("{}.sha256", spec.filename));
-        let _ = fs::write(sha_path, format!("{actual_sha}  {}\n", spec.filename));
+        let _ = atomic_write_bytes(
+            &sha_path,
+            format!("{actual_sha}  {}\n", spec.filename).as_bytes(),
+        );
 
         downloaded.push(code.clone());
     }
@@ -553,6 +1154,7 @@ pub async fn install_onnx_ppocr_models(
     let model_dir = paths.models_dir().join("onnx_ppocr");
     fs::create_dir_all(&model_dir)?;
     fs::create_dir_all(paths.onnx_runtime_dir())?;
+    let _install_lock = acquire_models_lock(&model_dir)?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
@@ -582,22 +1184,18 @@ pub async fn install_onnx_ppocr_models(
                 resp.status()
             )));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            VisionError::OcrEngineFailed(format!("failed reading {filename} stream: {e}"))
-        })?;
+        let bytes = download_bytes_bounded(resp, filename, MAX_ONNX_MODEL_BYTES).await?;
         if bytes.len() < min_bytes {
             return Err(VisionError::OcrEngineFailed(format!(
                 "downloaded {filename} is unexpectedly small ({} bytes)",
                 bytes.len()
             )));
         }
-        let tmp = model_dir.join(format!("{filename}.tmp"));
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, &dest)?;
+        atomic_write_bytes(&dest, &bytes)?;
         let digest = sha256_hex(&bytes);
-        let _ = fs::write(
-            model_dir.join(format!("{filename}.sha256")),
-            format!("{digest}  {filename}\n"),
+        let _ = atomic_write_bytes(
+            &model_dir.join(format!("{filename}.sha256")),
+            format!("{digest}  {filename}\n").as_bytes(),
         );
     }
 
@@ -630,6 +1228,16 @@ mod tests {
             );
             assert!(entry.url.starts_with("https://"));
             assert!(entry.filename.ends_with(".traineddata"));
+            let sha = entry
+                .sha256
+                .as_deref()
+                .expect("every allowlisted model must have a pinned SHA-256");
+            assert_eq!(sha.len(), 64, "invalid sha256 length for {}", entry.code);
+            assert!(
+                sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "non-hex sha256 for {}",
+                entry.code
+            );
         }
 
         for required in [

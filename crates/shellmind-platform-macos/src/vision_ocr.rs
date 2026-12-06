@@ -31,16 +31,22 @@ impl AppleVisionOcrEngine {
     }
 
     fn query_supported_languages() -> Vec<String> {
-        let req = VNRecognizeTextRequest::new();
-        req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-        let result = unsafe { req.supportedRecognitionLanguagesAndReturnError() };
-        match result {
-            Ok(arr) => arr.to_vec().into_iter().map(|s| s.to_string()).collect(),
-            Err(_) => Vec::new(),
-        }
+        objc2::rc::autoreleasepool(|_| {
+            let req = VNRecognizeTextRequest::new();
+            req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+            let result = unsafe { req.supportedRecognitionLanguagesAndReturnError() };
+            match result {
+                Ok(arr) => arr.to_vec().into_iter().map(|s| s.to_string()).collect(),
+                Err(_) => Vec::new(),
+            }
+        })
     }
 
     fn recognize_blocking(frame: &CapturedFrame, languages: &[String]) -> Result<Vec<OcrBlock>> {
+        objc2::rc::autoreleasepool(|_| Self::recognize_in_pool(frame, languages))
+    }
+
+    fn recognize_in_pool(frame: &CapturedFrame, languages: &[String]) -> Result<Vec<OcrBlock>> {
         let mut png_bytes = Vec::with_capacity((frame.width as usize) * (frame.height as usize));
         PngEncoder::new(&mut png_bytes)
             .write_image(
@@ -71,12 +77,13 @@ impl AppleVisionOcrEngine {
                 }
             }
             if matched.is_empty() {
-                req.setAutomaticallyDetectsLanguage(true);
-            } else {
-                let ns_langs: Vec<_> = matched.iter().map(|s| NSString::from_str(s)).collect();
-                let lang_arr = NSArray::from_retained_slice(&ns_langs);
-                req.setRecognitionLanguages(&lang_arr);
+                return Err(VisionError::OcrEngineFailed(format!(
+                    "Apple Vision OCR does not support any of the requested languages {languages:?}"
+                )));
             }
+            let ns_langs: Vec<_> = matched.iter().map(|s| NSString::from_str(s)).collect();
+            let lang_arr = NSArray::from_retained_slice(&ns_langs);
+            req.setRecognitionLanguages(&lang_arr);
         } else {
             req.setAutomaticallyDetectsLanguage(true);
         }

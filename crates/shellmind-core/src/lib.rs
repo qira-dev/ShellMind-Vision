@@ -28,5 +28,6 @@ pub use model::{
 pub use paths::AppPaths;
 pub use policy::{
     MAX_HTTP_BODY_BYTES, MAX_IMAGE_BYTES, MAX_SVG_BYTES, PASSWORD_MASK, SafetyPolicy,
+    read_regular_file_bounded, validate_regular_file,
 };
 pub use refs::{ElementFingerprint, RefEntry, RefRegistry};

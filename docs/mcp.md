@@ -15,17 +15,17 @@ ShellMind Vision implements **MCP `2025-11-25`** (backward-compatible with `2024
 ### 1. Grounded Observation & State Diffing (4 Tools)
 | Tool | Description |
 | :--- | :--- |
-| `observe_ui` | Captures live UI state via native Accessibility tree (zero-capture fast path when `include_ocr: false`) or tri-layer A11y + OCR + Contour + Set-of-Mark `[eN]` fusion. Assigns deterministic `@eN` refs with SHA-256 fingerprints. |
-| `query_ui` | Queries the live UI by text, role, or state without full snapshot serialization overhead. |
-| `wait_for` | Deterministically polls until a target element/text appears, disappears, or reaches a requested state with bounded timeout. |
-| `get_ui_diff` | Computes structural added/removed/modified diffs between a prior `snapshot_id` and the live UI state. |
+| `observe_ui` | Captures live UI state via native Accessibility tree (zero-capture fast path when `include_ocr: false`) or tri-layer A11y + OCR + Contour + Set-of-Mark `[eN]` fusion. Assigns session-scoped `@eN` refs with `(name, role, pid)` fingerprints and recursive/post-fusion password masking. |
+| `query_ui` | Queries the live UI by `role`, `name_contains`, `text_contains`, `focused_only`, `visible_only`, `app_id`, and optional `include_ocr` without full snapshot serialization overhead. |
+| `wait_for` | Deterministically polls until a target condition (`text_appears`, `text_disappears`, `element_appears`, `window_opens`, `screen_changes`) matches within a bounded timeout (preserving session snapshot LRU). |
+| `get_ui_diff` | Computes structural, textual, and frame-SHA-256 pixel diffs between two `snapshot_id`s. |
 
 ### 2. Silent Background & Verified Actions (3 Tools)
 | Tool | Description |
 | :--- | :--- |
-| `act` | Invokes a native accessibility action (`press`, `toggle`, `select`, `expand`, `collapse`, `focus`, `scroll_into_view`) on `@eN` in the background (`background: true` default), falling back to exact physical coordinates only when requested, with fingerprint verification and optional post-action `verify: true` UI diff. |
-| `fill` | Sets text on an input `@eN` silently via native Accessibility Value APIs (`AT-SPI2` / `UIA ValuePattern` / `AXValue`), falling back to Unicode physical typing when needed, with password masking and optional `verify: true` diff. |
-| `batch_actions` | Executes an ordered sequence of grounded actions atomically with early stop on error or stale fingerprint. |
+| `act` | Invokes a native accessibility action (`press`, `toggle`, `select`, `expand`, `collapse`, `focus`, `scroll_into_view`) on `@eN` in the background (`background: true` default), or hardware `click`, `double_click`, `right_click`, `hover` (falling back automatically on `UnsupportedCapability`), with `(name, role, pid)` fingerprint verification and optional same-window `verify: true` UI diff. |
+| `fill` | Sets text on an input `@eN` silently via native Accessibility Value APIs (`AT-SPI2` / `UIA ValuePattern` / `AXValue`), falling back to click + select-all + Unicode physical typing when unsupported, with password masking and optional same-window `verify: true` diff. |
+| `batch_actions` | Executes an ordered sequence of grounded actions (up to 64 steps) with `abort_on_error: true` returning `isError: true` while preserving all already-executed step results so side effects are never lost. |
 
 ### 3. Deterministic Image, OCR & SVG Inspection (6 Tools)
 | Tool | Description |

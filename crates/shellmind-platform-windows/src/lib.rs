@@ -114,9 +114,22 @@ mod backend {
         ) -> Result<A11yWalkResult> {
             let wid = window_id.map(String::from);
             let opts = options.clone();
-            tokio::task::spawn_blocking(move || uia::walk_uia_tree(wid.as_deref(), &opts))
+            let timeout =
+                std::time::Duration::from_millis(opts.deadline_ms.clamp(500, 30_000) + 1500);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("smv-uia-walk".into())
+                .spawn(move || {
+                    let _ = tx.send(uia::walk_uia_tree(wid.as_deref(), &opts));
+                })
+                .map_err(|e| VisionError::Internal(format!("UIA walk thread spawn: {e}")))?;
+
+            tokio::time::timeout(timeout, rx)
                 .await
-                .map_err(|e| VisionError::Internal(format!("UIA walk join: {e}")))?
+                .map_err(|_| {
+                    VisionError::Timeout("Windows UIA walk exceeded wall-clock timeout".into())
+                })?
+                .map_err(|e| VisionError::Internal(format!("UIA walk channel: {e}")))?
         }
 
         async fn invoke_node(
@@ -127,9 +140,19 @@ mod backend {
         ) -> Result<()> {
             let h = handle.clone();
             let fp = fingerprint.clone();
-            tokio::task::spawn_blocking(move || uia::invoke_uia_node(&h, &fp, action))
+            let handle_id = handle.handle_id.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("smv-uia-invoke".into())
+                .spawn(move || {
+                    let _ = tx.send(uia::invoke_uia_node(&h, &fp, action));
+                })
+                .map_err(|e| VisionError::Internal(format!("UIA invoke thread spawn: {e}")))?;
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx)
                 .await
-                .map_err(|e| VisionError::Internal(format!("UIA invoke join: {e}")))?
+                .map_err(|_| VisionError::ActionTimeoutUnknownState(handle_id))?
+                .map_err(|e| VisionError::Internal(format!("UIA invoke channel: {e}")))?
         }
     }
 
@@ -146,6 +169,12 @@ mod backend {
             tokio::task::spawn_blocking(move || win32::click(point, button, kind, &mods))
                 .await
                 .map_err(|e| VisionError::Internal(format!("click join: {e}")))?
+        }
+
+        async fn move_cursor(&self, point: LogicalPoint) -> Result<()> {
+            tokio::task::spawn_blocking(move || win32::move_cursor(point))
+                .await
+                .map_err(|e| VisionError::Internal(format!("move_cursor join: {e}")))?
         }
 
         async fn drag(
@@ -217,7 +246,7 @@ mod backend {
             PlatformCapabilities {
                 os: "windows".into(),
                 display_server: "win32-dwm".into(),
-                zero_copy_capture: true,
+                zero_copy_capture: false,
                 occluded_window_capture: true,
                 background_a11y_invoke: true,
                 native_ocr: !langs.is_empty(),

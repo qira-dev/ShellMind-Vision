@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, c_void};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
@@ -29,7 +30,11 @@ use shellmind_platform::{
     CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier, MouseButton,
 };
 
+use crate::ax::require_accessibility_permission;
 use crate::mapping::{format_cg_window_id, key_name_to_cg_keycode, parse_cg_window_id};
+
+/// Apple `CGWindow.h`: `kCGWindowListOptionAll = 0` (includes minimized & other-Space windows).
+const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -44,6 +49,7 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
     fn CGEventCreateScrollWheelEvent2(
         source: *const c_void,
         units: u32,
@@ -57,6 +63,28 @@ unsafe extern "C" {
 
 pub fn has_screen_recording_permission() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn ensure_not_screen_locked() -> Result<()> {
+    unsafe {
+        let dict_ptr = CGSessionCopyCurrentDictionary();
+        if dict_ptr.is_null() {
+            return Ok(());
+        }
+        let dict: CFDictionary<CFString, CFType> =
+            CFDictionary::wrap_under_create_rule(dict_ptr.cast());
+        let key = CFString::new("CGSSessionScreenIsLocked");
+        if let Some(val) = dict.find(&key)
+            && val
+                .downcast::<CFBoolean>()
+                .is_some_and(|b| b == CFBoolean::true_value())
+        {
+            return Err(VisionError::ScreenLocked {
+                message: "macOS session screen is currently locked".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_not_secure_input() -> Result<()> {
@@ -102,11 +130,14 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
 
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let monitors = list_monitors().unwrap_or_default();
-    let opts = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    // Use kCGWindowListOptionAll so minimized and other-Space windows remain enumerable and
+    // restorable via `activate_window`.
+    let opts = K_CG_WINDOW_LIST_OPTION_ALL | kCGWindowListExcludeDesktopElements;
     let Some(arr) = CGDisplay::window_list_info(opts, Some(kCGNullWindowID)) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
+    let mut found_focused = false;
     let count = arr.len();
     for idx in 0..count {
         let Some(item_ptr) = arr.get(idx) else {
@@ -123,6 +154,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
         let pid = dict_i64(&dict, "kCGWindowOwnerPID").unwrap_or(0) as u32;
         let owner = dict_string(&dict, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".into());
         let title = dict_string(&dict, "kCGWindowName").unwrap_or_default();
+        let is_onscreen = dict_bool(&dict, "kCGWindowIsOnscreen").unwrap_or(false);
         let bounds = dict_bounds(&dict).unwrap_or(LogicalRect::new(0.0, 0.0, 0.0, 0.0));
         if bounds.area() <= 0.0 {
             continue;
@@ -138,14 +170,21 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
             })
             .map(|m| m.id.clone());
 
+        let focused = if is_onscreen && !found_focused {
+            found_focused = true;
+            true
+        } else {
+            false
+        };
+
         out.push(WindowInfo {
             window_id: format_cg_window_id(wid),
             id_space: IdSpace::NativeWm,
             pid,
             app_id: owner,
             title,
-            focused: out.is_empty(),
-            minimized: false,
+            focused,
+            minimized: !is_onscreen,
             monitor_id,
             bounds,
         });
@@ -155,6 +194,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
 
 /// 100% RAM capture via CoreGraphics (`CGDisplay::screenshot`) with exact Retina `CaptureTransform`.
 pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
+    ensure_not_screen_locked()?;
     if !has_screen_recording_permission() {
         return Err(VisionError::PermissionDeniedScreenRecording {
             message: "macOS Screen Recording permission not granted".into(),
@@ -216,20 +256,42 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
             )
         }
         CaptureTarget::FullDesktop => {
-            let mon = list_monitors()?
-                .into_iter()
+            // Union ALL active displays so multi-monitor Macs capture the full virtual desktop.
+            let mons = list_monitors()?;
+            if mons.is_empty() {
+                return Err(VisionError::NotFound("no active macOS display".into()));
+            }
+            let primary_scale = mons
+                .iter()
                 .find(|m| m.primary)
-                .ok_or_else(|| VisionError::NotFound("no primary display".into()))?;
+                .or_else(|| mons.first())
+                .map_or(1.0, |m| m.dpi_scale);
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for m in &mons {
+                min_x = min_x.min(m.logical_bounds.x);
+                min_y = min_y.min(m.logical_bounds.y);
+                max_x = max_x.max(m.logical_bounds.right());
+                max_y = max_y.max(m.logical_bounds.bottom());
+            }
+            let union = LogicalRect::new(
+                min_x,
+                min_y,
+                (max_x - min_x).max(1.0),
+                (max_y - min_y).max(1.0),
+            );
             let rect = CGRect::new(
-                &CGPoint::new(mon.logical_bounds.x, mon.logical_bounds.y),
-                &CGSize::new(mon.logical_bounds.width, mon.logical_bounds.height),
+                &CGPoint::new(union.x, union.y),
+                &CGSize::new(union.width, union.height),
             );
             (
                 rect,
                 kCGWindowListOptionOnScreenOnly,
                 kCGNullWindowID,
-                mon.logical_bounds,
-                mon.dpi_scale,
+                union,
+                primary_scale,
             )
         }
     };
@@ -284,15 +346,37 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
     })
 }
 
-struct QuartzReleaseCallback;
+struct QuartzReleaseCallback {
+    release_point: Mutex<Option<CGPoint>>,
+}
+
+impl QuartzReleaseCallback {
+    fn new(point: Option<CGPoint>) -> Self {
+        Self {
+            release_point: Mutex::new(point),
+        }
+    }
+
+    fn set_point(&self, pt: CGPoint) {
+        if let Ok(mut guard) = self.release_point.lock() {
+            *guard = Some(pt);
+        }
+    }
+}
 
 impl InputReleaseCallback for QuartzReleaseCallback {
     fn release_mouse(&self, button: HeldMouseButton) {
         let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
             return;
         };
-        let loc =
-            CGEvent::new(src.clone()).map_or_else(|()| CGPoint::new(0.0, 0.0), |e| e.location());
+        let loc = self
+            .release_point
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_else(|| {
+                CGEvent::new(src.clone()).map_or_else(|()| CGPoint::new(0.0, 0.0), |e| e.location())
+            });
         let (up_ty, cg_btn) = match button {
             HeldMouseButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
             HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
@@ -339,6 +423,8 @@ pub fn click(
     modifiers: &[Modifier],
 ) -> Result<()> {
     point.validate()?;
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
     if !modifiers.is_empty() {
         ensure_not_secure_input()?;
     }
@@ -368,7 +454,7 @@ pub fn click(
         ClickKind::Triple => 3_i64,
     };
 
-    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
+    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback::new(Some(pt))));
     let mut flags = CGEventFlags::CGEventFlagNull;
     for &m in modifiers {
         let (key_name, kc, flag) = modifier_to_key_and_flag(m);
@@ -413,6 +499,8 @@ pub fn drag(
 ) -> Result<()> {
     from.validate()?;
     to.validate()?;
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
     let (down_ty, drag_ty, up_ty, cg_btn) = match button {
@@ -436,21 +524,26 @@ pub fn drag(
         ),
     };
 
-    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
+    let release_cb = Arc::new(QuartzReleaseCallback::new(Some(CGPoint::new(
+        from.x, from.y,
+    ))));
+    let guard = InputGuard::new(release_cb.clone());
     let held_btn = to_held_mouse_button(button);
     let down = CGEvent::new_mouse_event(src.clone(), down_ty, CGPoint::new(from.x, from.y), cg_btn)
         .map_err(|()| VisionError::Internal("CGEvent drag down failed".into()))?;
     down.post(CGEventTapLocation::HID);
     guard.track_mouse_down(held_btn);
 
-    let steps = (duration_ms / 16).clamp(4, 60);
-    let delay = Duration::from_millis((duration_ms / steps).max(4));
+    let clamped_ms = duration_ms.min(10_000);
+    let steps = (clamped_ms / 16).clamp(4, 60);
+    let delay = Duration::from_millis((clamped_ms / steps).max(4));
     for i in 1..=steps {
         let t = (i as f64) / (steps as f64);
         let cx = from.x + (to.x - from.x) * t;
         let cy = from.y + (to.y - from.y) * t;
-        if let Ok(ev) = CGEvent::new_mouse_event(src.clone(), drag_ty, CGPoint::new(cx, cy), cg_btn)
-        {
+        let cur = CGPoint::new(cx, cy);
+        release_cb.set_point(cur);
+        if let Ok(ev) = CGEvent::new_mouse_event(src.clone(), drag_ty, cur, cg_btn) {
             ev.post(CGEventTapLocation::HID);
         }
         std::thread::sleep(delay);
@@ -464,8 +557,27 @@ pub fn drag(
     Ok(())
 }
 
+pub fn move_cursor(point: LogicalPoint) -> Result<()> {
+    point.validate()?;
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
+    let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
+    let mv = CGEvent::new_mouse_event(
+        src,
+        CGEventType::MouseMoved,
+        CGPoint::new(point.x, point.y),
+        CGMouseButton::Left,
+    )
+    .map_err(|()| VisionError::Internal("CGEvent move failed".into()))?;
+    mv.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
 pub fn scroll(point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
     point.validate()?;
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
     let mv = CGEvent::new_mouse_event(
@@ -495,6 +607,8 @@ pub fn scroll(point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
 
 /// Lossless Unicode text typing via `CGEvent::set_string` (supports Bengali, CJK, Emoji).
 pub fn type_text(text: &str) -> Result<()> {
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
     ensure_not_secure_input()?;
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
@@ -515,13 +629,15 @@ pub fn type_text(text: &str) -> Result<()> {
 
 /// Sends a normalized key chord (`Mod+` automatically maps to `Cmd+` on macOS) with RAII [`InputGuard`].
 pub fn press_key(chord: &KeyChord) -> Result<()> {
+    ensure_not_screen_locked()?;
+    require_accessibility_permission()?;
     ensure_not_secure_input()?;
     let keycode = key_name_to_cg_keycode(&chord.key)
         .ok_or_else(|| VisionError::InvalidInput(format!("unsupported key '{}'", chord.key)))?;
     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|()| VisionError::Internal("CGEventSource init failed".into()))?;
 
-    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback));
+    let guard = InputGuard::new(Arc::new(QuartzReleaseCallback::new(None)));
     let mut flags = CGEventFlags::CGEventFlagNull;
     for &m in &chord.modifiers {
         let (mod_name, mod_kc, flag) = modifier_to_key_and_flag(m);
@@ -552,7 +668,9 @@ pub fn press_key(chord: &KeyChord) -> Result<()> {
 pub fn scan_installed_apps() -> Vec<AppInfo> {
     let mut dirs = vec![
         PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Utilities"),
         PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join("Applications"));
@@ -579,6 +697,20 @@ pub fn scan_installed_apps() -> Vec<AppInfo> {
     }
     apps.sort_by(|a, b| a.app_id.cmp(&b.app_id));
     apps.dedup_by(|a, b| a.app_id == b.app_id);
+
+    if let Ok(windows) = list_windows() {
+        for app in &mut apps {
+            if let Some(win) = windows
+                .iter()
+                .find(|w| w.app_id.eq_ignore_ascii_case(&app.app_id))
+            {
+                app.running = true;
+                if win.pid > 0 {
+                    app.pid = Some(win.pid);
+                }
+            }
+        }
+    }
     apps
 }
 
@@ -605,12 +737,24 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
         .map_err(|e| VisionError::Internal(format!("failed launching '{}': {e}", entry.app_id)))?;
 
     let start = Instant::now();
-    let deadline = Duration::from_millis(timeout_ms.max(500));
+    let deadline = Duration::from_millis(timeout_ms.clamp(500, 60_000));
     while start.elapsed() < deadline {
-        if let Ok(wins) = list_windows()
-            && let Some(new_win) = wins.into_iter().find(|w| !existing.contains(&w.window_id))
-        {
-            return Ok(new_win);
+        if let Ok(wins) = list_windows() {
+            if let Some(new_win) = wins
+                .iter()
+                .find(|w| !existing.contains(&w.window_id))
+                .cloned()
+            {
+                return Ok(new_win);
+            }
+            // Handle single-instance macOS apps where `open -a` activates an existing window.
+            if start.elapsed() >= Duration::from_millis(600)
+                && let Some(active) = wins
+                    .into_iter()
+                    .find(|w| w.focused && w.app_id.eq_ignore_ascii_case(&entry.app_id))
+            {
+                return Ok(active);
+            }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -648,6 +792,17 @@ pub fn write_clipboard(text: &str) -> Result<()> {
         .map_err(|e| VisionError::UnsupportedCapability(format!("clipboard unavailable: {e}")))?;
     cb.set_text(text.to_string())
         .map_err(|e| VisionError::Internal(format!("clipboard write failed: {e}")))
+}
+
+fn dict_bool(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<bool> {
+    let k = CFString::new(key);
+    let val = dict.find(&k)?;
+    if let Some(b) = val.downcast::<CFBoolean>() {
+        return Some(b == CFBoolean::true_value());
+    }
+    val.downcast::<CFNumber>()
+        .and_then(|n| n.to_i64())
+        .map(|n| n != 0)
 }
 
 fn dict_string(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<String> {

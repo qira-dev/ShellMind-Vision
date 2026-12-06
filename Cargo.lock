@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-cli"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "clap",
@@ -2110,14 +2110,16 @@ dependencies = [
  "shellmind-vision",
  "tokio",
  "toml",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
 name = "shellmind-core"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "directories",
@@ -2134,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-mcp"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2163,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-platform"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2176,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-platform-linux"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "async-trait",
@@ -2196,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-platform-macos"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "accessibility-sys",
  "arboard",
@@ -2216,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "shellmind-platform-windows"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "async-trait",
@@ -2229,9 +2231,10 @@ dependencies = [
 
 [[package]]
 name = "shellmind-vision"
-version = "1.0.1"
+version = "2.0.1"
 dependencies = [
  "chrono",
+ "fs2",
  "image",
  "kurbo",
  "ndarray",
@@ -2246,6 +2249,7 @@ dependencies = [
  "shellmind-platform",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

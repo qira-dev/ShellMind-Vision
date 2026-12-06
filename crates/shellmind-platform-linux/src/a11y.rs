@@ -87,7 +87,7 @@ pub async fn list_windows_atspi(session: &LinuxSession) -> Result<Vec<WindowInfo
             let title = get_name(&conn, &w_dest, &w_path, per_call)
                 .await
                 .unwrap_or_default();
-            let states = get_state_flags(&conn, &w_dest, &w_path, per_call).await;
+            let (states, iconified) = get_state_flags(&conn, &w_dest, &w_path, per_call).await;
             let bounds = get_extents(&conn, &w_dest, &w_path, per_call)
                 .await
                 .unwrap_or(LogicalRect::new(0.0, 0.0, 0.0, 0.0));
@@ -95,7 +95,7 @@ pub async fn list_windows_atspi(session: &LinuxSession) -> Result<Vec<WindowInfo
                 continue;
             }
             let focused = states.focused;
-            let minimized = !states.visible;
+            let minimized = iconified || !states.visible;
             windows.push(WindowInfo {
                 window_id: format!("atspi://{w_dest}{w_path}"),
                 id_space: IdSpace::Atspi,
@@ -136,8 +136,8 @@ pub async fn walk_a11y_tree(
         node_count: 0,
         truncated: false,
         timed_out: false,
-        max_depth: options.max_depth,
-        max_nodes: options.max_nodes,
+        max_depth: options.max_depth.min(64),
+        max_nodes: options.max_nodes.min(100_000),
         deadline,
         per_call,
     };
@@ -169,12 +169,14 @@ pub async fn invoke_a11y_node(
     let conn = connect_a11y_bus(session).await?;
     let per_call = Duration::from_millis(500);
 
-    // Stale-node guard: verify live name & role before invoking.
+    // Stale-node guard: verify live name, role, and PID before invoking.
     let live_name = get_name(&conn, &dest, &path, per_call)
         .await
         .unwrap_or_default();
-    let live_role = get_role(&conn, &dest, &path, per_call).await;
-    RefRegistry::verify_fingerprint(fingerprint, &live_name, live_role)?;
+    let (live_states, _) = get_state_flags(&conn, &dest, &path, per_call).await;
+    let live_role = get_role(&conn, &dest, &path, live_states.editable, per_call).await;
+    let live_pid = get_bus_pid(&conn, &dest, per_call).await;
+    RefRegistry::verify_fingerprint_with_pid(fingerprint, &live_name, live_role, live_pid)?;
 
     match action {
         A11yAction::Press
@@ -253,10 +255,34 @@ fn walk_recursive<'a>(
         let name = get_name(conn, dest, path, state.per_call)
             .await
             .unwrap_or_default();
-        let role = get_role(conn, dest, path, state.per_call).await;
-        let states = get_state_flags(conn, dest, path, state.per_call).await;
-        let bounds = get_extents(conn, dest, path, state.per_call).await;
-        let pid = get_bus_pid(conn, dest, state.per_call).await.unwrap_or(0);
+        let (mut states, _) = get_state_flags(conn, dest, path, state.per_call).await;
+        let role = get_role(conn, dest, path, states.editable, state.per_call).await;
+        if role == A11yRole::PasswordInput {
+            states.password = true;
+        }
+        let bounds = if Instant::now() < state.deadline {
+            get_extents(conn, dest, path, state.per_call).await
+        } else {
+            state.timed_out = true;
+            None
+        };
+        let pid = if Instant::now() < state.deadline {
+            get_bus_pid(conn, dest, state.per_call).await.unwrap_or(0)
+        } else {
+            state.timed_out = true;
+            0
+        };
+
+        // Populate text value for non-password editable/text inputs via org.a11y.atspi.Text.
+        let value = if !states.password
+            && role != A11yRole::PasswordInput
+            && (states.editable || matches!(role, A11yRole::TextInput | A11yRole::ComboBox))
+            && Instant::now() < state.deadline
+        {
+            get_text_value(conn, dest, path, state.per_call).await
+        } else {
+            None
+        };
 
         let handle_id = format!("atspi://{dest}{path}");
         let mut children = Vec::new();
@@ -264,18 +290,29 @@ fn walk_recursive<'a>(
         if depth < state.max_depth && state.node_count < state.max_nodes {
             if Instant::now() >= state.deadline {
                 state.timed_out = true;
-            } else if let Ok(child_refs) = get_children(conn, dest, path, state.per_call).await {
-                for (c_dest, c_path) in child_refs {
-                    if Instant::now() >= state.deadline {
+            } else {
+                match get_children(conn, dest, path, state.per_call).await {
+                    Ok(child_refs) => {
+                        for (c_dest, c_path) in child_refs {
+                            if Instant::now() >= state.deadline {
+                                state.timed_out = true;
+                                break;
+                            }
+                            if state.node_count >= state.max_nodes {
+                                state.truncated = true;
+                                break;
+                            }
+                            let child =
+                                walk_recursive(conn, &c_dest, &c_path, depth + 1, state).await;
+                            children.push(child);
+                        }
+                    }
+                    Err(VisionError::Timeout(_)) => {
                         state.timed_out = true;
-                        break;
                     }
-                    if state.node_count >= state.max_nodes {
+                    Err(_) => {
                         state.truncated = true;
-                        break;
                     }
-                    let child = walk_recursive(conn, &c_dest, &c_path, depth + 1, state).await;
-                    children.push(child);
                 }
             }
         } else if depth >= state.max_depth || state.node_count >= state.max_nodes {
@@ -286,7 +323,7 @@ fn walk_recursive<'a>(
             uid: handle_id.clone(),
             role,
             name,
-            value: None,
+            value,
             description: None,
             states,
             bounds,
@@ -332,11 +369,37 @@ async fn get_children(
     .map_err(|_| VisionError::Timeout("AT-SPI2 GetChildren timed out".into()))?
     .map_err(|e| VisionError::Internal(format!("AT-SPI2 GetChildren error: {e}")))?;
 
-    let raw: Vec<(String, OwnedObjectPath)> = reply.body().deserialize().unwrap_or_default();
+    let raw: Vec<(String, OwnedObjectPath)> = reply
+        .body()
+        .deserialize()
+        .map_err(|e| VisionError::Internal(format!("AT-SPI2 GetChildren decode error: {e}")))?;
     Ok(raw
         .into_iter()
         .map(|(d, p)| (d, p.as_str().to_string()))
         .collect())
+}
+
+async fn get_text_value(
+    conn: &Connection,
+    dest: &str,
+    path: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let reply = tokio::time::timeout(
+        timeout,
+        conn.call_method(
+            Some(dest),
+            path,
+            Some("org.a11y.atspi.Text"),
+            "GetText",
+            &(0_i32, 4096_i32),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text: String = reply.body().deserialize().ok()?;
+    Some(text)
 }
 
 async fn get_name(conn: &Connection, dest: &str, path: &str, timeout: Duration) -> Option<String> {
@@ -357,7 +420,13 @@ async fn get_name(conn: &Connection, dest: &str, path: &str, timeout: Duration) 
     String::try_from(val).ok()
 }
 
-async fn get_role(conn: &Connection, dest: &str, path: &str, timeout: Duration) -> A11yRole {
+async fn get_role(
+    conn: &Connection,
+    dest: &str,
+    path: &str,
+    editable: bool,
+    timeout: Duration,
+) -> A11yRole {
     let Ok(Ok(reply)) = tokio::time::timeout(
         timeout,
         conn.call_method(
@@ -373,7 +442,7 @@ async fn get_role(conn: &Connection, dest: &str, path: &str, timeout: Duration) 
         return A11yRole::Unknown;
     };
     let code: u32 = reply.body().deserialize().unwrap_or(0);
-    map_atspi_role(code)
+    map_atspi_role_with_state(code, editable)
 }
 
 async fn get_state_flags(
@@ -381,7 +450,7 @@ async fn get_state_flags(
     dest: &str,
     path: &str,
     timeout: Duration,
-) -> A11yState {
+) -> (A11yState, bool) {
     let Ok(Ok(reply)) = tokio::time::timeout(
         timeout,
         conn.call_method(
@@ -394,25 +463,36 @@ async fn get_state_flags(
     )
     .await
     else {
-        return A11yState::default();
+        return (A11yState::default(), false);
     };
     let bits: Vec<u32> = reply.body().deserialize().unwrap_or_default();
+    decode_atspi_state_bits(&bits)
+}
+
+/// Decodes AT-SPI2 `AtspiStateType` bitset (`atspi-constants.h`, 0-indexed from `ATSPI_STATE_INVALID=0`).
+/// Returns `(A11yState, iconified)`.
+pub fn decode_atspi_state_bits(bits: &[u32]) -> (A11yState, bool) {
     let has = |bit: u32| -> bool {
         let word = (bit / 32) as usize;
         let offset = bit % 32;
         bits.get(word).is_some_and(|w| (w & (1_u32 << offset)) != 0)
     };
-    // Standard AT-SPI2 StateType bit indices
-    A11yState {
-        enabled: has(7),             // STATE_ENABLED
-        focused: has(11) || has(1),  // STATE_FOCUSED | STATE_ACTIVE
-        visible: has(28) || has(24), // STATE_VISIBLE | STATE_SHOWING
+    // Verified against /usr/include/at-spi-2.0/atspi/atspi-constants.h (at-spi2-core):
+    // ACTIVE=1, CHECKED=4, DEFUNCT=6, EDITABLE=7, ENABLED=8, EXPANDABLE=9, EXPANDED=10,
+    // FOCUSABLE=11, FOCUSED=12, ICONIFIED=15, SELECTABLE=22, SELECTED=23, SENSITIVE=24,
+    // SHOWING=25, TRANSIENT=28, VISIBLE=30.
+    let state = A11yState {
+        enabled: has(8),             // ATSPI_STATE_ENABLED
+        focused: has(12) || has(1),  // ATSPI_STATE_FOCUSED | ATSPI_STATE_ACTIVE
+        visible: has(30) || has(25), // ATSPI_STATE_VISIBLE | ATSPI_STATE_SHOWING
         checked: if has(4) { Some(true) } else { None },
-        expanded: if has(9) { Some(true) } else { None },
-        selected: if has(22) { Some(true) } else { None },
-        editable: has(6), // STATE_EDITABLE
+        expanded: if has(10) { Some(true) } else { None },
+        selected: if has(23) { Some(true) } else { None },
+        editable: has(7), // ATSPI_STATE_EDITABLE
         password: false,
-    }
+    };
+    let iconified = has(15); // ATSPI_STATE_ICONIFIED
+    (state, iconified)
 }
 
 async fn get_extents(
@@ -492,38 +572,110 @@ pub async fn focus_atspi_window(session: &LinuxSession, window_id: &str) -> Resu
     }
 }
 
-/// Maps AT-SPI2 `AtspiRole` numeric codes to normalized [`A11yRole`].
-const fn map_atspi_role(code: u32) -> A11yRole {
+/// Maps AT-SPI2 `AtspiRole` numeric codes (`atspi-constants.h`, 0-indexed from `ATSPI_ROLE_INVALID=0`)
+/// to normalized [`A11yRole`], distinguishing editable `ATSPI_ROLE_TEXT` from static text.
+pub const fn map_atspi_role_with_state(code: u32, editable: bool) -> A11yRole {
     match code {
-        2 => A11yRole::Alert,
-        7 => A11yRole::CheckBox,
-        11 => A11yRole::ComboBox,
-        16 => A11yRole::Dialog,
-        22 | 68 => A11yRole::Window, // Frame / Window
-        26 => A11yRole::Image,
-        28 => A11yRole::Label,
-        30 => A11yRole::List,
-        31 => A11yRole::ListItem,
-        32 => A11yRole::Menu,
-        34 => A11yRole::MenuItem,
-        36 => A11yRole::Tab,
-        37 => A11yRole::TabList,
-        38 => A11yRole::Panel,
-        39 => A11yRole::PasswordInput,
-        42 => A11yRole::Button, // PushButton
-        43 => A11yRole::RadioButton,
-        47 => A11yRole::ScrollBar,
-        50 => A11yRole::Slider,
-        54 => A11yRole::Table,
-        55 => A11yRole::Cell,
-        60 | 18 => A11yRole::TextInput, // Text / Entry
-        62 => A11yRole::Toolbar,
-        64 => A11yRole::Tree,
-        65 => A11yRole::TreeItem,
-        73 => A11yRole::Application,
-        80..=82 => A11yRole::Document,
-        83 => A11yRole::Heading,
-        86 => A11yRole::Link,
+        61 => {
+            if editable {
+                A11yRole::TextInput
+            } else {
+                A11yRole::Label
+            }
+        }
+        other => map_atspi_role(other),
+    }
+}
+
+/// Maps AT-SPI2 `AtspiRole` numeric codes (`atspi-constants.h`, 0-indexed from `ATSPI_ROLE_INVALID=0`)
+/// to normalized [`A11yRole`].
+pub const fn map_atspi_role(code: u32) -> A11yRole {
+    match code {
+        2 => A11yRole::Alert,               // ATSPI_ROLE_ALERT
+        7 | 130 => A11yRole::CheckBox,      // ATSPI_ROLE_CHECK_BOX / ATSPI_ROLE_SWITCH
+        8 | 35 | 45 => A11yRole::MenuItem,  // CHECK_MENU_ITEM / MENU_ITEM / RADIO_MENU_ITEM
+        11 => A11yRole::ComboBox,           // ATSPI_ROLE_COMBO_BOX
+        16 => A11yRole::Dialog,             // ATSPI_ROLE_DIALOG
+        23 | 69 => A11yRole::Window,        // ATSPI_ROLE_FRAME / ATSPI_ROLE_WINDOW
+        27 => A11yRole::Image,              // ATSPI_ROLE_IMAGE
+        29 | 61 | 116 => A11yRole::Label,   // LABEL / TEXT (read-only) / STATIC
+        31 | 98 => A11yRole::List,          // ATSPI_ROLE_LIST / ATSPI_ROLE_LIST_BOX
+        32 => A11yRole::ListItem,           // ATSPI_ROLE_LIST_ITEM
+        33 | 34 | 41 => A11yRole::Menu,     // MENU / MENU_BAR / POPUP_MENU
+        37 => A11yRole::Tab,                // ATSPI_ROLE_PAGE_TAB
+        38 => A11yRole::TabList,            // ATSPI_ROLE_PAGE_TAB_LIST
+        39 => A11yRole::Panel,              // ATSPI_ROLE_PANEL
+        40 => A11yRole::PasswordInput,      // ATSPI_ROLE_PASSWORD_TEXT
+        43 | 62 | 129 => A11yRole::Button,  // BUTTON / TOGGLE_BUTTON / PUSH_BUTTON_MENU
+        44 => A11yRole::RadioButton,        // ATSPI_ROLE_RADIO_BUTTON
+        48 => A11yRole::ScrollBar,          // ATSPI_ROLE_SCROLL_BAR
+        51 => A11yRole::Slider,             // ATSPI_ROLE_SLIDER
+        55 => A11yRole::Table,              // ATSPI_ROLE_TABLE
+        56 => A11yRole::Cell,               // ATSPI_ROLE_TABLE_CELL
+        63 => A11yRole::Toolbar,            // ATSPI_ROLE_TOOL_BAR
+        65 | 66 => A11yRole::Tree,          // ATSPI_ROLE_TREE / ATSPI_ROLE_TREE_TABLE
+        75 => A11yRole::Application,        // ATSPI_ROLE_APPLICATION
+        79 => A11yRole::TextInput,          // ATSPI_ROLE_ENTRY
+        82 | 92..=96 => A11yRole::Document, // DOCUMENT_FRAME / SPREADSHEET / PRESENTATION / TEXT / WEB / EMAIL
+        83 => A11yRole::Heading,            // ATSPI_ROLE_HEADING
+        88 => A11yRole::Link,               // ATSPI_ROLE_LINK
+        91 => A11yRole::TreeItem,           // ATSPI_ROLE_TREE_ITEM
         _ => A11yRole::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atspi_state_bits_match_atspi_constants_header() {
+        // FOCUSABLE (11) alone must NOT report focused=true; FOCUSED (12) must.
+        let (focusable_only, iconified) = decode_atspi_state_bits(&[1_u32 << 11]);
+        assert!(!focusable_only.focused);
+        assert!(!iconified);
+
+        let (focused, _) = decode_atspi_state_bits(&[1_u32 << 12]);
+        assert!(focused.focused);
+
+        // DEFUNCT (6) must NOT set editable; EDITABLE (7) must; ENABLED (8) must set enabled.
+        let (defunct, _) = decode_atspi_state_bits(&[1_u32 << 6]);
+        assert!(!defunct.editable);
+        assert!(!defunct.enabled);
+
+        let (editable_enabled, _) = decode_atspi_state_bits(&[(1_u32 << 7) | (1_u32 << 8)]);
+        assert!(editable_enabled.editable);
+        assert!(editable_enabled.enabled);
+
+        // CHECKED (4), EXPANDED (10), SELECTED (23), SHOWING (25), VISIBLE (30), ICONIFIED (15)
+        let (full, is_iconified) = decode_atspi_state_bits(&[(1_u32 << 4)
+            | (1_u32 << 10)
+            | (1_u32 << 15)
+            | (1_u32 << 23)
+            | (1_u32 << 25)
+            | (1_u32 << 30)]);
+        assert_eq!(full.checked, Some(true));
+        assert_eq!(full.expanded, Some(true));
+        assert_eq!(full.selected, Some(true));
+        assert!(full.visible);
+        assert!(is_iconified);
+    }
+
+    #[test]
+    fn atspi_role_codes_match_atspi_constants_header() {
+        assert_eq!(map_atspi_role(23), A11yRole::Window); // FRAME
+        assert_eq!(map_atspi_role(69), A11yRole::Window); // WINDOW
+        assert_eq!(map_atspi_role(39), A11yRole::Panel); // PANEL
+        assert_eq!(map_atspi_role(40), A11yRole::PasswordInput); // PASSWORD_TEXT
+        assert_eq!(map_atspi_role(43), A11yRole::Button); // BUTTON
+        assert_eq!(map_atspi_role(44), A11yRole::RadioButton); // RADIO_BUTTON
+        assert_eq!(map_atspi_role(61), A11yRole::Label); // TEXT (read-only)
+        assert_eq!(map_atspi_role_with_state(61, true), A11yRole::TextInput); // TEXT (editable)
+        assert_eq!(map_atspi_role(79), A11yRole::TextInput); // ENTRY
+        assert_eq!(map_atspi_role(75), A11yRole::Application); // APPLICATION
+        assert_eq!(map_atspi_role(83), A11yRole::Heading); // HEADING
+        assert_eq!(map_atspi_role(88), A11yRole::Link); // LINK
+        assert_eq!(map_atspi_role(91), A11yRole::TreeItem); // TREE_ITEM
+        assert_eq!(map_atspi_role(130), A11yRole::CheckBox); // SWITCH
     }
 }

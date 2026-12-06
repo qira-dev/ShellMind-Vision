@@ -71,7 +71,43 @@ pub fn fuse_tri_layer(
     elements
 }
 
-/// Fuses OCR blocks into `elements`: enriches overlapping A11y elements and appends unmatched blocks.
+/// Maximum container-to-item area ratio for point-containment merging onto non-container elements.
+const MAX_CONTAINMENT_AREA_RATIO: f64 = 6.0;
+
+/// Finds the best (smallest-area) existing non-container element matching `bbox`.
+/// Container roles (`Window`, `Panel`, `Document`, `Application`, etc.) never absorb inner
+/// OCR blocks or visual icon boxes via unbounded `contains_point`, preventing Tri-Layer Fusion
+/// from silently dropping Layer 2 / Layer 3 elements inside accessible windows.
+fn find_best_merge_candidate(
+    elements: &[UiElement],
+    bbox: shellmind_core::LogicalRect,
+    iou_threshold: f64,
+) -> Option<usize> {
+    let center = bbox.center();
+    let item_area = bbox.area().max(1.0);
+    let mut best: Option<(usize, f64)> = None;
+
+    for (idx, el) in elements.iter().enumerate() {
+        let el_area = el.logical_bbox.area();
+        let iou = el.logical_bbox.iou(bbox);
+        let matches_iou = iou >= iou_threshold
+            && (!el.role.is_container() || el_area <= item_area * MAX_CONTAINMENT_AREA_RATIO);
+        let matches_contained = !el.role.is_container()
+            && el.logical_bbox.contains_point(center)
+            && el_area <= item_area * MAX_CONTAINMENT_AREA_RATIO;
+
+        if (matches_iou || matches_contained)
+            && best.is_none_or(|(_, best_area)| el_area < best_area)
+        {
+            best = Some((idx, el_area));
+        }
+    }
+
+    best.map(|(idx, _)| idx)
+}
+
+/// Fuses OCR blocks into `elements`: enriches tightly-matching leaf A11y elements and appends
+/// unmatched OCR blocks as distinct `ElementSource::Ocr` elements.
 pub fn merge_ocr_elements(
     elements: &mut Vec<UiElement>,
     ocr_blocks: &[OcrBlock],
@@ -81,14 +117,18 @@ pub fn merge_ocr_elements(
     let mut next_idx = elements.len() + 1;
     for block in ocr_blocks {
         let block_center = block.logical_bbox.center();
-        if let Some(existing) = elements.iter_mut().find(|el| {
-            el.logical_bbox.iou(block.logical_bbox) >= iou_threshold
-                || el.logical_bbox.contains_point(block_center)
-        }) {
+        if let Some(best_idx) =
+            find_best_merge_candidate(elements, block.logical_bbox, iou_threshold)
+        {
+            let existing = &mut elements[best_idx];
             if existing.source == ElementSource::A11y {
                 existing.source = ElementSource::A11yAndOcr;
             }
-            if existing.name.trim().is_empty() && !block.text.trim().is_empty() {
+            if existing.role != A11yRole::PasswordInput
+                && !existing.states.password
+                && existing.name.trim().is_empty()
+                && !block.text.trim().is_empty()
+            {
                 existing.name.clone_from(&block.text);
             }
             continue;
@@ -116,7 +156,7 @@ pub fn merge_ocr_elements(
     }
 }
 
-/// Appends visually detected icon/component boxes that do not overlap existing A11y/OCR elements.
+/// Appends visually detected icon/component boxes that do not overlap existing leaf A11y/OCR elements.
 pub fn merge_visual_boxes(
     elements: &mut Vec<UiElement>,
     visual_boxes: &[VisualBox],
@@ -126,11 +166,7 @@ pub fn merge_visual_boxes(
     let mut next_idx = elements.len() + 1;
     for vbox in visual_boxes {
         let center = vbox.logical_bbox.center();
-        let overlaps = elements.iter().any(|el| {
-            el.logical_bbox.iou(vbox.logical_bbox) >= iou_threshold
-                || el.logical_bbox.contains_point(center)
-        });
-        if overlaps {
+        if find_best_merge_candidate(elements, vbox.logical_bbox, iou_threshold).is_some() {
             continue;
         }
         elements.push(UiElement {
@@ -152,5 +188,107 @@ pub fn merge_visual_boxes(
             native_handle: None,
         });
         next_idx += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shellmind_core::{LogicalRect, PhysicalRect};
+
+    use super::*;
+
+    #[test]
+    fn container_window_and_panel_do_not_swallow_ocr_or_visual_icons() {
+        let root = A11yNode {
+            uid: "win".into(),
+            role: A11yRole::Window,
+            name: "Dashboard".into(),
+            value: None,
+            description: None,
+            states: A11yState {
+                enabled: true,
+                visible: true,
+                ..Default::default()
+            },
+            bounds: Some(LogicalRect::new(0.0, 0.0, 1280.0, 800.0)),
+            native_handle: None,
+            children: vec![A11yNode {
+                uid: "panel".into(),
+                role: A11yRole::Panel,
+                name: "MainPanel".into(),
+                value: None,
+                description: None,
+                states: A11yState::default(),
+                bounds: Some(LogicalRect::new(0.0, 0.0, 1280.0, 800.0)),
+                native_handle: None,
+                children: vec![A11yNode {
+                    uid: "btn-blank".into(),
+                    role: A11yRole::Button,
+                    name: String::new(),
+                    value: None,
+                    description: None,
+                    states: A11yState {
+                        enabled: true,
+                        visible: true,
+                        ..Default::default()
+                    },
+                    bounds: Some(LogicalRect::new(100.0, 100.0, 120.0, 36.0)),
+                    native_handle: None,
+                    children: vec![],
+                }],
+            }],
+        };
+
+        let ocr_blocks = vec![
+            // Overlaps blank button -> should enrich button to A11yAndOcr with name "Deploy"
+            OcrBlock {
+                text: "Deploy".into(),
+                text_raw: "Deploy".into(),
+                confidence: 0.96,
+                logical_bbox: LogicalRect::new(110.0, 106.0, 90.0, 22.0),
+                image_bbox: PhysicalRect::new(110, 106, 90, 22),
+                words: vec![],
+            },
+            // Canvas-only text inside the full-window panel -> MUST be preserved as ElementSource::Ocr
+            OcrBlock {
+                text: "Revenue $42,000".into(),
+                text_raw: "Revenue $42,000".into(),
+                confidence: 0.94,
+                logical_bbox: LogicalRect::new(500.0, 300.0, 180.0, 24.0),
+                image_bbox: PhysicalRect::new(500, 300, 180, 24),
+                words: vec![],
+            },
+        ];
+
+        let visual_boxes = vec![VisualBox {
+            label: "gear_icon".into(),
+            confidence: 0.88,
+            logical_bbox: LogicalRect::new(1180.0, 40.0, 32.0, 32.0),
+            image_bbox: PhysicalRect::new(1180, 40, 32, 32),
+        }];
+
+        let tf = CaptureTransform::identity(1280, 800);
+        let policy = SafetyPolicy::default();
+        let fused = fuse_tri_layer(&root, &ocr_blocks, &visual_boxes, &tf, &policy);
+
+        // Button enriched with OCR name
+        let btn = fused
+            .iter()
+            .find(|el| el.role == A11yRole::Button)
+            .expect("button present");
+        assert_eq!(btn.source, ElementSource::A11yAndOcr);
+        assert_eq!(btn.name, "Deploy");
+
+        // Canvas OCR block preserved as distinct element (NOT swallowed by Window/Panel)
+        let canvas_ocr = fused
+            .iter()
+            .find(|el| el.source == ElementSource::Ocr && el.name == "Revenue $42,000");
+        assert!(canvas_ocr.is_some(), "OCR element must not be swallowed");
+
+        // Visual icon preserved as distinct element (NOT swallowed by Window/Panel)
+        let icon = fused
+            .iter()
+            .find(|el| el.source == ElementSource::VisualIcon && el.name == "gear_icon");
+        assert!(icon.is_some(), "VisualIcon element must not be swallowed");
     }
 }

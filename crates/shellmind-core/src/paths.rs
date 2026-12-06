@@ -1,9 +1,14 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
 
 use crate::error::{Result, VisionError};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// OS-standard directory layout for ShellMind Vision.
 /// Never writes runtime files, logs, locks, or caches inside the source repository.
@@ -45,14 +50,15 @@ impl AppPaths {
         let (runtime_dir, state_dir, logs_dir) = {
             let state = dirs.data_local_dir().to_path_buf();
             let runtime = state.join("runtime");
-            let logs = dirs
-                .data_local_dir()
-                .parent()
-                .and_then(Path::parent)
-                .map_or_else(
-                    || state.join("logs"),
-                    |lib| lib.join("Logs").join("ShellMindVision"),
-                );
+            let logs = directories::BaseDirs::new().map_or_else(
+                || state.join("logs"),
+                |base| {
+                    base.home_dir()
+                        .join("Library")
+                        .join("Logs")
+                        .join("ShellMindVision")
+                },
+            );
             (runtime, state, logs)
         };
 
@@ -107,6 +113,10 @@ impl AppPaths {
         self.runtime_dir.join("daemon.lock")
     }
 
+    pub fn startup_lock_file(&self) -> PathBuf {
+        self.runtime_dir.join("startup.lock")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.runtime_dir.join("daemon.pid")
     }
@@ -136,19 +146,48 @@ impl AppPaths {
     }
 }
 
-/// Writes a secret file atomically with restrictive permissions (`0600` on Unix).
+/// Writes a secret file atomically with restrictive permissions (`0600` on Unix) from creation,
+/// eliminating any world-readable window before `chmod` and avoiding fixed `.tmp` collisions.
 pub fn write_restricted_file(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| VisionError::InvalidInput("secret path has no parent directory".into()))?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(VisionError::Io(err));
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VisionError::Io(err));
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 

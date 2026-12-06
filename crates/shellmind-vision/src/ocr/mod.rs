@@ -228,8 +228,15 @@ pub fn find_text_in_blocks(
         .collect();
 
     let mut matches = Vec::new();
+    let needle_full = if case_sensitive {
+        trimmed.to_string()
+    } else {
+        trimmed.to_lowercase()
+    };
+    let needle_compact: String = needle_full.split_whitespace().collect();
 
     for block in blocks {
+        let mut matched_in_block = false;
         if !block.words.is_empty() && !query_tokens.is_empty() {
             let n = query_tokens.len();
             if block.words.len() >= n {
@@ -254,60 +261,99 @@ pub fn find_text_in_blocks(
                     };
 
                     if is_match {
-                        let mut min_x = f64::INFINITY;
-                        let mut min_y = f64::INFINITY;
-                        let mut max_x = f64::NEG_INFINITY;
-                        let mut max_y = f64::NEG_INFINITY;
-                        let mut conf_sum = 0.0_f32;
-                        let mut text_parts = Vec::with_capacity(n);
-
-                        for w in slice {
-                            min_x = min_x.min(w.logical_bbox.x);
-                            min_y = min_y.min(w.logical_bbox.y);
-                            max_x = max_x.max(w.logical_bbox.right());
-                            max_y = max_y.max(w.logical_bbox.bottom());
-                            conf_sum += w.confidence;
-                            text_parts.push(w.text.as_str());
-                        }
-
-                        let bbox = LogicalRect::new(
-                            min_x,
-                            min_y,
-                            (max_x - min_x).max(0.0),
-                            (max_y - min_y).max(0.0),
-                        );
-                        matches.push(TextMatch {
-                            matched_text: text_parts.join(" "),
-                            confidence: conf_sum / (n as f32),
-                            match_bbox: bbox,
-                            match_center: bbox.center(),
-                        });
+                        matched_in_block = true;
+                        matches.push(build_word_slice_match(slice));
                     }
                 }
             }
-        } else {
-            let hay = if case_sensitive {
-                block.text.clone()
-            } else {
-                block.text.to_lowercase()
-            };
-            let needle = if case_sensitive {
-                trimmed.to_string()
-            } else {
-                trimmed.to_lowercase()
-            };
-            if hay.contains(&needle) {
-                matches.push(TextMatch {
-                    matched_text: block.text.clone(),
-                    confidence: block.confidence,
-                    match_bbox: block.logical_bbox,
-                    match_center: block.logical_bbox.center(),
-                });
+        }
+
+        // Fallback for space-less scripts (CJK/Japanese/Thai) or per-character word segmentation
+        // where a multi-character query spans adjacent words (e.g., query "你好" vs words ["你", "好"]).
+        if !matched_in_block {
+            if !block.words.is_empty() && !needle_compact.is_empty() {
+                let mut concat = String::new();
+                let mut word_spans: Vec<(usize, usize, usize)> =
+                    Vec::with_capacity(block.words.len());
+                for (idx, w) in block.words.iter().enumerate() {
+                    let norm_w: String = if case_sensitive {
+                        w.text.split_whitespace().collect()
+                    } else {
+                        w.text.to_lowercase().split_whitespace().collect()
+                    };
+                    let start_b = concat.len();
+                    concat.push_str(&norm_w);
+                    let end_b = concat.len();
+                    word_spans.push((start_b, end_b, idx));
+                }
+                if let Some(pos) = concat.find(&needle_compact) {
+                    let match_end = pos + needle_compact.len();
+                    let covering: Vec<usize> = word_spans
+                        .iter()
+                        .filter(|&&(s, e, _)| e > pos && s < match_end)
+                        .map(|&(_, _, idx)| idx)
+                        .collect();
+                    if let (Some(&first), Some(&last)) = (covering.first(), covering.last()) {
+                        let slice = &block.words[first..=last];
+                        matches.push(build_word_slice_match(slice));
+                        matched_in_block = true;
+                    }
+                }
+            }
+
+            if !matched_in_block {
+                let hay = if case_sensitive {
+                    block.text.clone()
+                } else {
+                    block.text.to_lowercase()
+                };
+                let hay_compact: String = hay.split_whitespace().collect();
+                if hay.contains(&needle_full)
+                    || (!needle_compact.is_empty() && hay_compact.contains(&needle_compact))
+                {
+                    matches.push(TextMatch {
+                        matched_text: block.text.clone(),
+                        confidence: block.confidence,
+                        match_bbox: block.logical_bbox,
+                        match_center: block.logical_bbox.center(),
+                    });
+                }
             }
         }
     }
 
     matches
+}
+
+fn build_word_slice_match(slice: &[shellmind_core::OcrWord]) -> TextMatch {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut conf_sum = 0.0_f32;
+    let mut text_parts = Vec::with_capacity(slice.len());
+
+    for w in slice {
+        min_x = min_x.min(w.logical_bbox.x);
+        min_y = min_y.min(w.logical_bbox.y);
+        max_x = max_x.max(w.logical_bbox.right());
+        max_y = max_y.max(w.logical_bbox.bottom());
+        conf_sum += w.confidence;
+        text_parts.push(w.text.as_str());
+    }
+
+    let bbox = LogicalRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    );
+    TextMatch {
+        matched_text: text_parts.join(" "),
+        confidence: conf_sum / (slice.len().max(1) as f32),
+        match_bbox: bbox,
+        match_center: bbox.center(),
+    }
 }
 
 pub fn normalize_lang_code(raw: &str) -> String {
@@ -317,8 +363,8 @@ pub fn normalize_lang_code(raw: &str) -> String {
         "hi" | "hi-in" | "hindi" => "hin".into(),
         "ja" | "ja-jp" | "japanese" => "jpn".into(),
         "ko" | "ko-kr" | "korean" => "kor".into(),
-        "zh" | "zh-cn" | "zh-hans" | "chinese" => "chi_sim".into(),
-        "zh-tw" | "zh-hk" | "zh-hant" => "chi_tra".into(),
+        "zh" | "zh-cn" | "zh-sg" | "zh-my" | "zh-hans" | "chinese" => "chi_sim".into(),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => "chi_tra".into(),
         "ar" | "ar-sa" | "arabic" => "ara".into(),
         "de" | "de-de" | "german" => "deu".into(),
         "fr" | "fr-fr" | "french" => "fra".into(),
@@ -332,22 +378,39 @@ pub fn normalize_lang_code(raw: &str) -> String {
         "tr" | "tr-tr" | "turkish" => "tur".into(),
         "pl" | "pl-pl" | "polish" => "pol".into(),
         "nl" | "nl-nl" | "dutch" => "nld".into(),
-        "ur" | "urdu" => "urd".into(),
-        "ta" | "tamil" => "tam".into(),
-        "te" | "telugu" => "tel".into(),
+        "ur" | "ur-pk" | "urdu" => "urd".into(),
+        "ta" | "ta-in" | "tamil" => "tam".into(),
+        "te" | "te-in" | "telugu" => "tel".into(),
+        "mr" | "marathi" => "mar".into(),
+        "gu" | "gujarati" => "guj".into(),
+        "kn" | "kannada" => "kan".into(),
+        "ml" | "malayalam" => "mal".into(),
+        "pa" | "punjabi" => "pan".into(),
+        "he" | "he-il" | "hebrew" => "heb".into(),
+        "el" | "el-gr" | "greek" => "ell".into(),
+        "fa" | "fa-ir" | "persian" | "farsi" => "fas".into(),
+        "id" | "id-id" | "indonesian" => "ind".into(),
+        "ms" | "ms-my" | "malay" => "msa".into(),
+        "sv" | "sv-se" | "swedish" => "swe".into(),
+        "nb" | "no" | "norwegian" => "nor".into(),
+        "da" | "da-dk" | "danish" => "dan".into(),
+        "fi" | "fi-fi" | "finnish" => "fin".into(),
+        "cs" | "cs-cz" | "czech" => "ces".into(),
+        "ro" | "ro-ro" | "romanian" => "ron".into(),
+        "hu" | "hu-hu" | "hungarian" => "hun".into(),
         other => other.to_string(),
     }
 }
 
-fn iso639_2_to_primary_bcp47(iso: &str) -> &str {
+pub fn iso639_2_to_primary_bcp47(iso: &str) -> &str {
     match iso {
         "eng" => "en",
         "ben" => "bn",
         "hin" => "hi",
-        "jpn" => "ja",
-        "kor" => "ko",
-        "chi_sim" => "zh-hans",
-        "chi_tra" => "zh-hant",
+        "jpn" | "jpn_vert" => "ja",
+        "kor" | "kor_vert" => "ko",
+        "chi_sim" | "chi_sim_vert" => "zh-hans",
+        "chi_tra" | "chi_tra_vert" => "zh-hant",
         "ara" => "ar",
         "deu" => "de",
         "fra" => "fr",
@@ -361,6 +424,78 @@ fn iso639_2_to_primary_bcp47(iso: &str) -> &str {
         "tur" => "tr",
         "pol" => "pl",
         "nld" => "nl",
+        "urd" => "ur",
+        "tam" => "ta",
+        "tel" => "te",
+        "mar" => "mr",
+        "guj" => "gu",
+        "kan" => "kn",
+        "mal" => "ml",
+        "pan" => "pa",
+        "heb" => "he",
+        "ell" => "el",
+        "fas" => "fa",
+        "ind" => "id",
+        "msa" => "ms",
+        "swe" => "sv",
+        "nor" => "nb",
+        "dan" => "da",
+        "fin" => "fi",
+        "ces" => "cs",
+        "ron" => "ro",
+        "hun" => "hu",
+        "cat" => "ca",
+        "hrv" => "hr",
+        "slk" => "sk",
+        "slv" => "sl",
+        "bul" => "bg",
+        "srp" => "sr",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shellmind_core::{OcrWord, PhysicalRect};
+
+    use super::*;
+
+    #[test]
+    fn find_text_in_blocks_matches_spaceless_cjk_split_across_words() {
+        let block = OcrBlock {
+            text: "你 好 世界".into(),
+            text_raw: "你 好 世界".into(),
+            confidence: 0.95,
+            logical_bbox: LogicalRect::new(10.0, 20.0, 90.0, 20.0),
+            image_bbox: PhysicalRect::new(10, 20, 90, 20),
+            words: vec![
+                OcrWord {
+                    text: "你".into(),
+                    text_raw: "你".into(),
+                    confidence: 0.96,
+                    logical_bbox: LogicalRect::new(10.0, 20.0, 20.0, 20.0),
+                    image_bbox: PhysicalRect::new(10, 20, 20, 20),
+                },
+                OcrWord {
+                    text: "好".into(),
+                    text_raw: "好".into(),
+                    confidence: 0.94,
+                    logical_bbox: LogicalRect::new(32.0, 20.0, 20.0, 20.0),
+                    image_bbox: PhysicalRect::new(32, 20, 20, 20),
+                },
+                OcrWord {
+                    text: "世界".into(),
+                    text_raw: "世界".into(),
+                    confidence: 0.95,
+                    logical_bbox: LogicalRect::new(56.0, 20.0, 40.0, 20.0),
+                    image_bbox: PhysicalRect::new(56, 20, 40, 20),
+                },
+            ],
+        };
+
+        let found = find_text_in_blocks(&[block], "你好", false);
+        assert_eq!(found.len(), 1);
+        assert!((found[0].match_bbox.x - 10.0).abs() < 1e-6);
+        assert!((found[0].match_bbox.right() - 52.0).abs() < 1e-6);
     }
 }

@@ -11,13 +11,17 @@ pub struct UiaPath {
 }
 
 /// Parses a canonical Windows `window_id` (`"hwnd:0x1234"` or `"0x1234"` or decimal) into `isize`.
+/// Rejects `0` and negative values so a null/sentinel HWND can never bypass UIPI checks.
 pub fn parse_hwnd_id(raw: &str) -> Option<isize> {
     let s = raw.trim().strip_prefix("hwnd:").unwrap_or(raw.trim());
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        usize::from_str_radix(hex, 16).ok().map(|v| v as isize)
+    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16)
+            .ok()
+            .and_then(|v| isize::try_from(v).ok())
     } else {
         s.parse::<isize>().ok()
-    }
+    };
+    parsed.filter(|&v| v > 0)
 }
 
 /// Formats a Win32 `HWND` integer value into canonical `"hwnd:0x..."` format.
@@ -97,8 +101,8 @@ pub const fn map_uia_control_type(control_type_id: i32, is_password: bool) -> A1
         50013 => A11yRole::RadioButton,
         50014 => A11yRole::ScrollBar,
         50015 => A11yRole::Slider,
-        50018 => A11yRole::TabList,
-        50019 => A11yRole::Tab,
+        50018 => A11yRole::TabList, // UIA_TabControlTypeId
+        50019 => A11yRole::Tab,     // UIA_TabItemControlTypeId
         50020 => A11yRole::Label,
         50021 => A11yRole::Toolbar,
         50023 => A11yRole::Tree,
@@ -109,6 +113,47 @@ pub const fn map_uia_control_type(control_type_id: i32, is_password: bool) -> A1
         50030 => A11yRole::Document,
         50032 => A11yRole::Window,
         _ => A11yRole::Unknown,
+    }
+}
+
+/// Maps ISO-639-2 / Tesseract language codes to WinRT BCP-47 language tags.
+pub fn iso639_2_to_winrt_bcp47(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "eng" | "en" => "en-US",
+        "ben" | "bn" => "bn",
+        "hin" | "hi" => "hi",
+        "ara" | "ar" => "ar",
+        "jpn" | "jpn_vert" | "ja" => "ja",
+        "kor" | "kor_vert" | "ko" => "ko",
+        "chi_sim" | "chi_sim_vert" => "zh-Hans",
+        "chi_tra" | "chi_tra_vert" => "zh-Hant",
+        "rus" | "ru" => "ru",
+        "ukr" | "uk" => "uk",
+        "fra" | "fr" => "fr",
+        "deu" | "de" => "de",
+        "spa" | "es" => "es",
+        "ita" | "it" => "it",
+        "por" | "pt" => "pt",
+        "nld" | "nl" => "nl",
+        "pol" | "pl" => "pl",
+        "tur" | "tr" => "tr",
+        "vie" | "vi" => "vi",
+        "tha" | "th" => "th",
+        "swe" | "sv" => "sv",
+        "nor" | "nb" => "nb",
+        "dan" | "da" => "da",
+        "fin" | "fi" => "fi",
+        "ces" | "cs" => "cs",
+        "ron" | "ro" => "ro",
+        "hun" | "hu" => "hu",
+        "ell" | "el" => "el",
+        "heb" | "he" => "he",
+        "urd" | "ur" => "ur",
+        "tam" | "ta" => "ta",
+        "tel" | "te" => "te",
+        "ind" | "id" => "id",
+        "msa" | "ms" => "ms",
+        _ => code.trim(),
     }
 }
 
@@ -179,7 +224,13 @@ mod tests {
     #[test]
     fn parses_hwnd_and_maps_negative_virtual_desktop_coords() {
         assert_eq!(parse_hwnd_id("hwnd:0x1a2b"), Some(0x1a2b));
+        assert_eq!(parse_hwnd_id("hwnd:0"), None);
+        assert_eq!(parse_hwnd_id("0"), None);
+        assert_eq!(parse_hwnd_id("-5"), None);
         assert_eq!(format_hwnd_id(0x1a2b), "hwnd:0x1a2b");
+        assert_eq!(iso639_2_to_winrt_bcp47("ben"), "bn");
+        assert_eq!(iso639_2_to_winrt_bcp47("chi_sim"), "zh-Hans");
+        assert_eq!(iso639_2_to_winrt_bcp47("eng"), "en-US");
 
         // Left monitor at x=-1920..0, primary at 0..1920 -> total virtual width = 3840
         let (nx, ny) = to_virtual_desktop_abs(-1920.0, 0.0, -1920, 0, 3840, 1080);

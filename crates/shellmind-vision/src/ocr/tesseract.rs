@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shellmind_core::{
     CapturedFrame, ImageFormat, OcrBlock, OcrWord, PhysicalRect, Result, VisionError,
@@ -11,6 +12,38 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::preprocess::{encode_rgba, frame_to_rgba, preprocess_for_ocr};
+
+/// Hard wall-clock timeout per Tesseract subprocess invocation so corrupt/oversized frames
+/// can never wedge the bounded OCR semaphore.
+pub const TESSERACT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Probes whether the `tesseract` CLI executable is installed and runnable on `PATH`,
+/// returning its version banner on success.
+pub fn probe_tesseract_binary() -> std::result::Result<String, String> {
+    let out = std::process::Command::new("tesseract")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("tesseract binary not found on PATH ({e})"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "tesseract --version exited with {}: {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first_line = stdout
+        .lines()
+        .next()
+        .unwrap_or("tesseract available")
+        .trim()
+        .to_string();
+    Ok(first_line)
+}
 
 /// Bounded async Tesseract fallback engine (Tier 3 for 123+ languages).
 /// Always propagates errors explicitly as `OCR_ENGINE_FAILED` (never returns silent empty lists).
@@ -45,16 +78,20 @@ impl TesseractFallback {
 
         let lang_arg = languages.join("+");
         let mut cmd = Command::new("tesseract");
+        // Use `-c tessedit_create_tsv=1` instead of positional `tsv` config file so self-provisioned
+        // `TESSDATA_PREFIX` directories (which hold `.traineddata` files without `configs/tsv`) work reliably.
         cmd.arg("stdin")
             .arg("stdout")
             .arg("-l")
             .arg(&lang_arg)
             .arg("--psm")
             .arg("6")
-            .arg("tsv")
+            .arg("-c")
+            .arg("tessedit_create_tsv=1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if models_dir.is_dir() && has_all_traineddata(models_dir, languages) {
             cmd.env("TESSDATA_PREFIX", models_dir);
@@ -66,12 +103,24 @@ impl TesseractFallback {
             ))
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&png_bytes).await?;
-            stdin.shutdown().await?;
-        }
+        let run_future = async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&png_bytes).await?;
+                stdin.shutdown().await?;
+            }
+            child.wait_with_output().await
+        };
 
-        let output = child.wait_with_output().await?;
+        let output = tokio::time::timeout(TESSERACT_TIMEOUT, run_future)
+            .await
+            .map_err(|_| {
+                VisionError::OcrEngineFailed(format!(
+                    "tesseract timed out after {}s for languages {:?}",
+                    TESSERACT_TIMEOUT.as_secs(),
+                    languages
+                ))
+            })??;
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(VisionError::OcrEngineFailed(format!(

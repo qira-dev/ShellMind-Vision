@@ -22,7 +22,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub content_sha256: String,
-    pub languages: String,
+    pub languages: Vec<String>,
     pub engine: OcrEngineKind,
     pub transform_fingerprint: String,
 }
@@ -39,7 +39,7 @@ impl CacheKey {
         sorted.dedup();
         Self {
             content_sha256: content_sha256.into(),
-            languages: sorted.join("+"),
+            languages: sorted,
             engine,
             transform_fingerprint: transform_fingerprint.into(),
         }
@@ -62,14 +62,19 @@ impl<V: Clone> BoundedMap<V> {
         }
     }
 
-    fn get(&self, key: &CacheKey) -> Option<V> {
-        self.entries.get(key).cloned()
+    /// True LRU lookup: promotes accessed keys to the back so hot entries are never evicted.
+    fn get(&mut self, key: &CacheKey) -> Option<V> {
+        let val = self.entries.get(key).cloned()?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+        Some(val)
     }
 
     fn insert(&mut self, key: CacheKey, value: V) {
-        if !self.entries.contains_key(&key) {
-            self.order.push_back(key.clone());
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
         }
+        self.order.push_back(key.clone());
         self.entries.insert(key, value);
         while self.order.len() > self.capacity {
             if let Some(old) = self.order.pop_front() {
@@ -88,7 +93,7 @@ impl<V: Clone> BoundedMap<V> {
     }
 }
 
-/// Bounded in-memory cache for live screen-frame OCR results.
+/// Bounded LRU in-memory cache for live screen-frame OCR results.
 #[derive(Debug)]
 pub struct FrameCache {
     inner: RwLock<BoundedMap<Vec<OcrBlock>>>,
@@ -108,7 +113,7 @@ impl FrameCache {
     }
 
     pub fn get(&self, key: &CacheKey) -> Option<Vec<OcrBlock>> {
-        self.inner.read().get(key)
+        self.inner.write().get(key)
     }
 
     pub fn insert(&self, key: CacheKey, blocks: Vec<OcrBlock>) {
@@ -128,7 +133,7 @@ impl FrameCache {
     }
 }
 
-/// Bounded in-memory cache for inspected image-file OCR results.
+/// Bounded LRU in-memory cache for inspected image-file OCR results.
 #[derive(Debug)]
 pub struct FileOcrCache {
     inner: RwLock<BoundedMap<Vec<OcrBlock>>>,
@@ -148,7 +153,7 @@ impl FileOcrCache {
     }
 
     pub fn get(&self, key: &CacheKey) -> Option<Vec<OcrBlock>> {
-        self.inner.read().get(key)
+        self.inner.write().get(key)
     }
 
     pub fn insert(&self, key: CacheKey, blocks: Vec<OcrBlock>) {
@@ -181,11 +186,14 @@ mod tests {
 
         cache.insert(k1.clone(), vec![]);
         cache.insert(k2.clone(), vec![]);
+        // Touch k1 -> k2 becomes LRU and gets evicted when k3 is inserted.
+        assert!(cache.get(&k1).is_some());
         cache.insert(k3.clone(), vec![]);
 
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&k1).is_none());
-        assert!(cache.get(&k2).is_some());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
 
         cache.invalidate_all();
         assert!(cache.is_empty());

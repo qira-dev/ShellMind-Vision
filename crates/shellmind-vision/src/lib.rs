@@ -18,6 +18,7 @@ pub use ocr::models::{
     ensure_languages_with_state, install_onnx_ppocr_models, list_installed_languages,
     onnx_engine_status, parse_language_tokens, resolve_effective_languages,
 };
+pub use ocr::tesseract::probe_tesseract_binary;
 pub use ocr::{
     OcrOutcome, OcrRouter, OnnxEngineStatus, OnnxPpOcrEngine, TextMatch, find_text_in_blocks,
     normalize_lang_code,

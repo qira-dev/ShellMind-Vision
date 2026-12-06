@@ -110,7 +110,11 @@ impl LogicalRect {
     }
 
     pub fn area(self) -> f64 {
-        if self.width <= 0.0 || self.height <= 0.0 {
+        if !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
             0.0
         } else {
             self.width * self.height
@@ -122,10 +126,36 @@ impl LogicalRect {
     }
 
     pub fn contains_point(self, pt: LogicalPoint) -> bool {
+        if !pt.x.is_finite()
+            || !pt.y.is_finite()
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width < 0.0
+            || self.height < 0.0
+        {
+            return false;
+        }
         pt.x >= self.x && pt.x <= self.right() && pt.y >= self.y && pt.y <= self.bottom()
     }
 
     pub fn intersection(self, other: Self) -> Option<Self> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !other.x.is_finite()
+            || !other.y.is_finite()
+            || !other.width.is_finite()
+            || !other.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+            || other.width <= 0.0
+            || other.height <= 0.0
+        {
+            return None;
+        }
         let x1 = self.x.max(other.x);
         let y1 = self.y.max(other.y);
         let x2 = self.right().min(other.right());
@@ -142,21 +172,40 @@ impl LogicalRect {
         let Some(inter) = self.intersection(other) else {
             return 0.0;
         };
-        let inter_area = inter.area();
-        let union_area = self.area() + other.area() - inter_area;
-        if union_area <= 0.0 {
+        let scale = self
+            .width
+            .abs()
+            .max(self.height.abs())
+            .max(other.width.abs())
+            .max(other.height.abs());
+        if !scale.is_finite() || scale <= 0.0 {
+            return 0.0;
+        }
+        // Normalize by max dimension to avoid f64 overflow (`inf - inf = NaN`) on extreme rects.
+        let inter_area = (inter.width / scale) * (inter.height / scale);
+        let self_area = (self.width / scale) * (self.height / scale);
+        let other_area = (other.width / scale) * (other.height / scale);
+        let union_area = self_area + other_area - inter_area;
+        if !inter_area.is_finite() || !union_area.is_finite() || union_area <= 0.0 {
             0.0
         } else {
-            inter_area / union_area
+            (inter_area / union_area).clamp(0.0, 1.0)
         }
     }
 
-    /// Clamps this rectangle to stay within `bounds`.
+    /// Clamps this rectangle to stay within `bounds` (safe even if `bounds` has negative dims).
     pub fn clamp_to(self, bounds: Self) -> Self {
-        let x1 = self.x.clamp(bounds.x, bounds.right());
-        let y1 = self.y.clamp(bounds.y, bounds.bottom());
-        let x2 = self.right().clamp(bounds.x, bounds.right());
-        let y2 = self.bottom().clamp(bounds.y, bounds.bottom());
+        let min_x = bounds.x.min(bounds.right());
+        let max_x = bounds.x.max(bounds.right());
+        let min_y = bounds.y.min(bounds.bottom());
+        let max_y = bounds.y.max(bounds.bottom());
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            return Self::new(0.0, 0.0, 0.0, 0.0);
+        }
+        let x1 = self.x.clamp(min_x, max_x);
+        let y1 = self.y.clamp(min_y, max_y);
+        let x2 = self.right().clamp(min_x, max_x);
+        let y2 = self.bottom().clamp(min_y, max_y);
         Self::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
     }
 
@@ -351,14 +400,25 @@ impl CaptureTransform {
         )
     }
 
-    /// Canonical cache key representation of this transform.
+    /// Canonical exact-bit cache key representation of this transform.
     pub fn cache_fingerprint(&self) -> String {
+        // Normalize `-0.0` to `+0.0` so equivalent zeros share the exact same bit key.
+        let ox = if self.origin_logical.x == 0.0 {
+            0.0_f64
+        } else {
+            self.origin_logical.x
+        };
+        let oy = if self.origin_logical.y == 0.0 {
+            0.0_f64
+        } else {
+            self.origin_logical.y
+        };
         format!(
-            "{:.2},{:.2}:{:.4}x{:.4}:{}x{}",
-            self.origin_logical.x,
-            self.origin_logical.y,
-            self.scale_x,
-            self.scale_y,
+            "{:016x},{:016x}:{:016x}x{:016x}:{}x{}",
+            ox.to_bits(),
+            oy.to_bits(),
+            self.scale_x.to_bits(),
+            self.scale_y.to_bits(),
             self.image_width,
             self.image_height
         )
