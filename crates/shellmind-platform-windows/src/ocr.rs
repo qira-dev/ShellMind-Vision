@@ -219,7 +219,7 @@ fn recognize_blocking(frame: &CapturedFrame, languages: &[String]) -> Result<Vec
         .DetachBuffer()
         .map_err(|e| VisionError::OcrEngineFailed(format!("WinRT DetachBuffer failed: {e}")))?;
 
-    let bitmap = SoftwareBitmap::CreateCopyFromBufferWithAlpha(
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         bitmap_width as i32,
