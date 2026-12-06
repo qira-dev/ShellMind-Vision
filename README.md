@@ -8,7 +8,7 @@
 
 **Deterministic Desktop Vision, 124-Language OCR, SVG Geometry & Native Accessibility MCP Engine**
 
-*Replaces fragile Vision-LLM coordinate guessing and Node.js/Python/AppleScript wrappers with a single **~8.9 MiB** static Pure-Rust daemon—delivering equal native parity across **Linux** (Wayland Portals + X11 + `zbus` AT-SPI2), **Windows** (`PrintWindow`/`BitBlt` + batched COM UIA + WinRT OCR), and **macOS** (Quartz Retina + `AXUIElement` + Apple Vision OCR)—exposing **32 compile-time typed MCP tools**, **5 live resources**, silent background `@eN` UI actions, and a **3-tier script-aware 124-language OCR router**.*
+*Replaces fragile Vision-LLM coordinate guessing and Node.js/Python/AppleScript wrappers with a single **~9.2 MiB** static Pure-Rust daemon—delivering equal native parity across **Linux** (Wayland Portals + X11 + `zbus` AT-SPI2), **Windows** (`PrintWindow`/`BitBlt` + batched COM UIA + WinRT OCR), and **macOS** (Quartz Retina + `AXUIElement` + Apple Vision OCR)—exposing **32 compile-time typed MCP tools**, **5 live resources**, silent background `@eN` UI actions, and a **3-tier script-aware 124-model OCR router**.*
 
 [![CI](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/benchmarks.yml)
@@ -221,18 +221,18 @@ Automated on every commit and release by [`scripts/run_benchmarks.sh`](scripts/r
 
 | Target / Benchmark | SLO Guardrail | Verified Result |
 | :--- | :---: | :---: |
-| **Linux `x86_64` / `aarch64` Archive** | Binary `<= 20 MiB` | **`3.68 MB`** / **`3.46 MB`** `.tar.gz` (`8.98 MiB` unpacked) |
-| **macOS `aarch64` / `x86_64` Archive** | Binary `<= 20 MiB` | **`3.22 MB`** / **`3.30 MB`** `.tar.gz` |
-| **Windows `x86_64` / `aarch64` Archive** | Binary `<= 20 MiB` | **`3.14 MB`** / **`3.03 MB`** `.zip` (`7.1–7.7 MB` unpacked) |
-| **1,000-Element SVG Structural Parse** (`bench`) | `< 15.0 ms` | **`2.40 ms`** (`roxmltree` + `kurbo` exact Bezier extrema) |
-| **1280×720 UI Contour Detection** (`bench`) | `< 50.0 ms` | **`14.66 ms`** (12 UI boxes detected) |
-| **1280×720 Set-of-Mark `[eN]` RAM PNG** (`bench`) | `< 50.0 ms` | **`17.11 ms`** (`21.7 KB` in-RAM PNG) |
-| **Snapshot Token Compaction** (JSON → Compact YAML) | `>= 75%` reduction | **`84.4%` reduction** (`5,007 B` → `782 B`) |
-| **Zero-Capture A11y `observe_ui`** (`include_ocr: false`) | `< 80 ms` | **`~15–40 ms`** (179 live AT-SPI2 elements) |
+| **Linux `x86_64` / `aarch64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.83 MiB`** / **`3.60 MiB`** `.tar.gz` (`9.18 MiB` unpacked) |
+| **macOS `aarch64` / `x86_64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.32 MiB`** / **`3.41 MiB`** `.tar.gz` |
+| **Windows `x86_64` / `aarch64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.27 MiB`** / **`3.14 MiB`** `.zip` |
+| **1,000-Element SVG Structural Parse** (`bench`) | `< 15.0 ms` (50 ms CI) | **`2.48 ms`** (`roxmltree` + `kurbo` exact Bezier extrema) |
+| **1280×720 UI Contour Detection** (`bench`) | `< 50.0 ms` (250 ms CI) | **`14.36 ms`** (12 UI boxes detected) |
+| **1280×720 Set-of-Mark `[eN]` RAM PNG** (`bench`) | `< 50.0 ms` (500 ms CI) | **`16.44 ms`** (`21.7 KB` in-RAM PNG) |
+| **Snapshot Token Compaction** (JSON → Compact YAML) | `>= 50%` (75% target) | **`84.4%` reduction** (`5,007 B` → `782 B`) |
+| **Zero-Capture A11y `observe_ui`** (`include_ocr: false`) | `< 80 ms` | **`~15–40 ms`** (live AT-SPI2 elements) |
 | **Tier-2 ONNX PP-OCR Warm Cache** (`inspect_image_ocr`) | `< 250 ms` | **`172.7 ms`** (90 text blocks + 140 UI boxes, 57× speedup) |
 | **Exact Phrase Localization** (`find_text_in_image`) | `< 250 ms` | **`133.4 ms`** |
-| **4-RPC Cold `stdio --in-process` Gate** (`32` tools + `5` resources + SVG) | `< 200 ms` | **`98.7 ms`** |
-| **Graceful Daemon Restart** (`shellmind-vision restart`) | `< 500 ms` | **`245 ms`** (`81 ms` stop + `164 ms` start) |
+| **4-RPC Cold `stdio --in-process` Gate** (`32` tools + `5` resources + SVG) | `< 200 ms` (2000 ms CI) | **`137.59 ms`** |
+| **Graceful Daemon Restart** (`shellmind-vision restart`) | `< 500 ms` | **`253 ms`** (`83 ms` stop + `170 ms` start) |
 
 ---
 
