@@ -1024,7 +1024,7 @@ pub fn clipboard_has_concealed_marker() -> bool {
             .iter()
             .map(|name| RegisterClipboardFormatA(PCSTR(name.as_ptr().cast())))
             .collect();
-        if formats.iter().any(|f| *f == 0) {
+        if formats.contains(&0) {
             return false;
         }
         // IsClipboardFormatAvailable works without opening the clipboard; the explicit
