@@ -125,6 +125,11 @@ pub enum ClipboardContent {
         height: u32,
         png_base64: String,
     },
+    /// The OS reports a password-manager concealment marker on the clipboard
+    /// (`org.nspasteboard.ConcealedType` / `TransientType`, Windows
+    /// `ExcludeClipboardContentFromMonitorProcessing`, Linux `x-kde-passwordManagerHint`).
+    /// Contents are never readable by this process.
+    Concealed,
     Empty,
 }
 

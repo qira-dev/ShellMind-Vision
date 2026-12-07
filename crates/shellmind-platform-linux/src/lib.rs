@@ -322,11 +322,16 @@ mod backend {
     #[async_trait]
     impl ClipboardProvider for LinuxPlatformBackend {
         async fn read(&self, max_bytes: usize) -> Result<ClipboardContent> {
-            tokio::task::spawn_blocking(move || clipboard::read_clipboard(max_bytes))
-                .await
-                .map_err(|e| {
-                    shellmind_core::VisionError::Internal(format!("clipboard join: {e}"))
-                })?
+            let session = self.current_session();
+            let x11_display = session.x11_display.clone();
+            tokio::task::spawn_blocking(move || {
+                if clipboard::clipboard_has_concealed_marker(x11_display.as_deref()) {
+                    return Ok(ClipboardContent::Concealed);
+                }
+                clipboard::read_clipboard(max_bytes)
+            })
+            .await
+            .map_err(|e| shellmind_core::VisionError::Internal(format!("clipboard join: {e}")))?
         }
 
         async fn write_text(&self, text: &str) -> Result<()> {

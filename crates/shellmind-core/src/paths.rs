@@ -133,6 +133,11 @@ impl AppPaths {
         self.config_dir.join("policy.toml")
     }
 
+    /// Emergency kill-switch flag checked before every mutating tool call.
+    pub fn pause_flag_file(&self) -> PathBuf {
+        self.runtime_dir.join("paused.flag")
+    }
+
     pub fn models_dir(&self) -> PathBuf {
         self.cache_dir.join("models")
     }

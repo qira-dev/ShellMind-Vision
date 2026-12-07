@@ -43,6 +43,26 @@ pub struct SafetyPolicy {
     /// Maximum clipboard read size in bytes (prevents context flooding).
     #[serde(default = "default_max_clipboard_bytes")]
     pub max_clipboard_bytes: usize,
+
+    /// Write one JSON line per mutating tool call to a daily-rotating redacted audit log.
+    #[serde(default = "default_true")]
+    pub audit_log_enabled: bool,
+
+    /// Sliding-window ceiling on mutating tool calls per 1-second window.
+    #[serde(default = "default_max_actions_per_sec")]
+    pub max_actions_per_sec: u32,
+
+    /// Maximum steps accepted in a single `batch_actions` call.
+    #[serde(default = "default_max_batch_steps")]
+    pub max_batch_steps: usize,
+
+    /// Normalized key chords never sent by `press_key` (e.g. Ctrl+Alt+Delete).
+    #[serde(default = "default_blocked_key_chords")]
+    pub blocked_key_chords: Vec<String>,
+
+    /// OS desktop-shell processes that can never be closed via `close_window`.
+    #[serde(default = "default_protected_shell_apps")]
+    pub protected_shell_apps: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -70,6 +90,30 @@ const fn default_max_clipboard_bytes() -> usize {
     64 * 1024
 }
 
+const fn default_max_actions_per_sec() -> u32 {
+    20
+}
+
+const fn default_max_batch_steps() -> usize {
+    50
+}
+
+fn default_blocked_key_chords() -> Vec<String> {
+    vec!["ctrl+alt+delete".into()]
+}
+
+fn default_protected_shell_apps() -> Vec<String> {
+    vec![
+        "explorer.exe".into(),
+        "finder".into(),
+        "gnome-shell".into(),
+        "plasmashell".into(),
+        "kwin_wayland".into(),
+        "hyprland".into(),
+        "sway".into(),
+    ]
+}
+
 impl Default for SafetyPolicy {
     fn default() -> Self {
         Self {
@@ -78,8 +122,61 @@ impl Default for SafetyPolicy {
             max_nodes: default_max_nodes(),
             max_output_bytes: default_max_output_bytes(),
             max_clipboard_bytes: default_max_clipboard_bytes(),
+            audit_log_enabled: true,
+            max_actions_per_sec: default_max_actions_per_sec(),
+            max_batch_steps: default_max_batch_steps(),
+            blocked_key_chords: default_blocked_key_chords(),
+            protected_shell_apps: default_protected_shell_apps(),
         }
     }
+}
+
+impl SafetyPolicy {
+    /// Returns true when `app_id` or `title` names a protected OS desktop-shell process.
+    /// Matching is case-insensitive and separator-insensitive (`org.gnome.Shell`,
+    /// `GNOME Shell`, and `gnome-shell` all match the `gnome-shell` pattern) so dot-notation
+    /// app ids and human window titles cannot bypass the guard.
+    pub fn is_protected_shell(&self, app_id: &str, title: &str) -> bool {
+        let normalize = |raw: &str| -> String {
+            raw.to_lowercase()
+                .chars()
+                .filter(|c| !matches!(c, '-' | '.' | '_' | ' '))
+                .collect()
+        };
+        let app_lc = normalize(app_id);
+        let title_lc = normalize(title);
+        self.protected_shell_apps
+            .iter()
+            .filter(|pat| !pat.is_empty())
+            .any(|pat| {
+                let pat_lc = normalize(pat);
+                !pat_lc.is_empty() && (app_lc.contains(&pat_lc) || title_lc.contains(&pat_lc))
+            })
+    }
+
+    /// Returns true when a canonical chord string (lowercase, `+`-joined modifiers first,
+    /// e.g. `"ctrl+alt+delete"`) matches a policy-blocked key chord.
+    pub fn is_blocked_chord(&self, canonical_chord: &str) -> bool {
+        let normalized = normalize_chord_str(canonical_chord);
+        self.blocked_key_chords
+            .iter()
+            .any(|blocked| normalize_chord_str(blocked) == normalized)
+    }
+}
+
+/// Normalizes a free-form chord string (`"Ctrl+Alt+Delete"`) to a canonical form that is
+/// case-insensitive AND modifier-order-insensitive: parts are lowercased and sorted, so
+/// `Ctrl+Alt+Delete`, `alt+ctrl+delete`, and `Alt+Ctrl+DEL` all normalize identically.
+pub fn normalize_chord_str(raw: &str) -> String {
+    let mut parts: Vec<String> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join("+")
 }
 
 impl SafetyPolicy {

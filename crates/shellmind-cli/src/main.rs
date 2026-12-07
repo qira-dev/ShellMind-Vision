@@ -121,6 +121,10 @@ enum Commands {
     },
     /// Run live platform & environment self-diagnostics.
     Doctor,
+    /// Emergency kill-switch: pause every mutating desktop tool until `resume` runs.
+    Pause,
+    /// Lift the emergency kill-switch created by `pause` and re-enable mutating tools.
+    Resume,
     /// List or download allowlisted OCR language models (124 tessdata_fast models, English default).
     /// Supports both `lang list` / `lang active` / `lang add ben` and `lang ben --list --catalog`.
     Lang {
@@ -1019,6 +1023,46 @@ async fn main() {
                 }
             },
         },
+        Commands::Pause => {
+            if let Err(e) = paths.ensure_dirs() {
+                eprintln!("pause error: {e}");
+                std::process::exit(1);
+            }
+            let flag = paths.pause_flag_file();
+            if flag.exists() {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "already_paused": true, "flag": flag.display().to_string() })
+                );
+            } else if let Err(e) = shellmind_core::paths::write_restricted_file(&flag, b"paused") {
+                eprintln!("pause error: {e}");
+                std::process::exit(1);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "paused": true, "flag": flag.display().to_string() })
+                );
+            }
+        }
+        Commands::Resume => {
+            if let Err(e) = paths.ensure_dirs() {
+                eprintln!("resume error: {e}");
+                std::process::exit(1);
+            }
+            let flag = paths.pause_flag_file();
+            let removed = match fs::remove_file(&flag) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    eprintln!("resume error: {}", shellmind_core::VisionError::Io(err));
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "resumed": removed, "flag": flag.display().to_string() })
+            );
+        }
         Commands::Doctor => {
             let mut report = backend.doctor().await;
             let onnx = onnx_engine_status(&paths);

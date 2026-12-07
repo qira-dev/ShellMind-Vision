@@ -28,6 +28,7 @@ pub struct MockPlatformBackend {
     a11y_root: RwLock<A11yNode>,
     clipboard: RwLock<String>,
     clipboard_image: RwLock<Option<(u32, u32, String)>>,
+    clipboard_concealed: RwLock<bool>,
     input_log: RwLock<Vec<String>>,
     allowlisted_apps: Vec<AppInfo>,
     frame_fill_byte: RwLock<u8>,
@@ -211,6 +212,7 @@ impl MockPlatformBackend {
             a11y_root: RwLock::new(a11y_root),
             clipboard: RwLock::new(String::new()),
             clipboard_image: RwLock::new(None),
+            clipboard_concealed: RwLock::new(false),
             input_log: RwLock::new(Vec::new()),
             allowlisted_apps,
             frame_fill_byte: RwLock::new(240),
@@ -234,6 +236,12 @@ impl MockPlatformBackend {
             }
         }
         wins.push(window);
+    }
+
+    /// Flags the mock clipboard as carrying a password-manager concealment marker. When set,
+    /// `read` reports `ClipboardContent::Concealed` and never exposes contents.
+    pub fn set_clipboard_concealed(&self, concealed: bool) {
+        *self.clipboard_concealed.write() = concealed;
     }
 
     /// Places an image on the mock clipboard (`png_base64` must be a valid PNG for OCR paths).
@@ -640,6 +648,9 @@ impl AppLauncher for MockPlatformBackend {
 #[async_trait]
 impl ClipboardProvider for MockPlatformBackend {
     async fn read(&self, max_bytes: usize) -> Result<ClipboardContent> {
+        if *self.clipboard_concealed.read() {
+            return Ok(ClipboardContent::Concealed);
+        }
         if let Some((width, height, png_base64)) = self.clipboard_image.read().clone() {
             if png_base64.len() > max_bytes {
                 return Err(VisionError::PayloadTooLarge(format!(

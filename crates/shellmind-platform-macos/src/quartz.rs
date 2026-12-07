@@ -765,6 +765,42 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
     )))
 }
 
+/// Returns true when the general pasteboard carries a password-manager concealment marker
+/// (`org.nspasteboard.ConcealedType` / `org.nspasteboard.TransientType`). Only marker
+/// presence is reported; pasteboard contents are never read or copied.
+pub fn clipboard_has_concealed_marker() -> bool {
+    use objc2::class;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::NSString;
+
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pasteboard.is_null() {
+            return false;
+        }
+        let types: *mut AnyObject = msg_send![pasteboard, types];
+        if types.is_null() {
+            return false;
+        }
+        let count: usize = msg_send![types, count];
+        if count == 0 {
+            return false;
+        }
+        let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+        let transient = NSString::from_str("org.nspasteboard.TransientType");
+        (0..count).any(|i| {
+            let element: *mut NSString = msg_send![types, objectAtIndex: i];
+            if element.is_null() {
+                return false;
+            }
+            let is_concealed: bool = msg_send![element, isEqualToString: &*concealed];
+            let is_transient: bool = msg_send![element, isEqualToString: &*transient];
+            is_concealed || is_transient
+        })
+    }
+}
+
 pub fn read_clipboard(max_bytes: usize) -> Result<ClipboardContent> {
     let mut cb = arboard::Clipboard::new()
         .map_err(|e| VisionError::UnsupportedCapability(format!("clipboard unavailable: {e}")))?;

@@ -8,10 +8,11 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shellmind_core::{
-    AppPaths, CacheKey, CaptureTransform, CapturedFrame, CheckStatus, CompactFormat, DoctorCheck,
-    ElementFingerprint, FileOcrCache, FrameCache, FrameThumbnail, IdSpace, ImageFormat,
-    LogicalPoint, MAX_IMAGE_BYTES, NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result,
-    SafetyPolicy, UiSnapshot, VisionError, WindowInfo, compute_ui_diff, sha256_hex,
+    AppPaths, AuditEvent, CacheKey, CaptureTransform, CapturedFrame, CheckStatus, CompactFormat,
+    DoctorCheck, ElementFingerprint, FileOcrCache, FrameCache, FrameThumbnail, IdSpace,
+    ImageFormat, LogicalPoint, MAX_IMAGE_BYTES, NativeHandle, OcrBlock, OcrEngineKind, RefRegistry,
+    Result, SafetyPolicy, UiSnapshot, VisionError, WindowInfo, compute_ui_diff,
+    normalize_chord_str, sha256_hex,
 };
 use shellmind_platform::{
     A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier,
@@ -49,6 +50,26 @@ const COLD_A11Y_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// Delay after `auto_focus` activation so the compositor can raise/restack the target window.
 const AUTO_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
 
+/// Rate-limit window for mutating tool calls.
+const MUTATION_RATE_WINDOW: Duration = Duration::from_secs(1);
+/// Tools that mutate desktop state and are subject to the kill-switch, rate limiter, and audit.
+pub const MUTATING_TOOLS: [&str; 13] = [
+    "act",
+    "fill",
+    "click",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "launch_app",
+    "close_window",
+    "move_window",
+    "resize_window",
+    "a11y_invoke_node",
+    "clipboard_write",
+];
+/// Tools whose text payload character counts are audited (text itself is never recorded).
+const TEXT_BEARING_TOOLS: [&str; 3] = ["fill", "type_text", "clipboard_write"];
 /// Semantic actions accepted by the `act` tool.
 const VALID_ACT_ACTIONS: [&str; 11] = [
     "click",
@@ -92,6 +113,10 @@ pub struct McpRuntime {
     /// never interleave clicks/drags/keystrokes mid-gesture. Read-only observation tools
     /// never acquire this lock and stay fully parallel.
     pub input_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Sliding 1-second window of mutating-call instants enforcing `SafetyPolicy::max_actions_per_sec`.
+    mutation_times: Arc<parking_lot::Mutex<std::collections::VecDeque<Instant>>>,
+    /// Redacted daily-rotating audit trail for mutating tool calls.
+    pub audit: shellmind_core::AuditLogger,
 }
 
 impl fmt::Debug for McpRuntime {
@@ -148,10 +173,99 @@ impl McpRuntime {
             frame_cache: FrameCache::default(),
             file_ocr_cache: FileOcrCache::default(),
             ocr_router,
+            audit: shellmind_core::AuditLogger::new(paths.logs_dir.clone()),
             paths,
             binary_sha256,
             runtime_mode,
             input_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            mutation_times: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+
+    /// Emergency kill-switch + sliding-window rate limiter shared by every mutating tool.
+    /// Returns `POLICY_DENIED` when the user paused automation (`shellmind-vision pause`) or
+    /// when more than `SafetyPolicy::max_actions_per_sec` mutating calls arrive within one
+    /// second. Always called BEFORE any hardware/OS mutation and after argument validation
+    /// so dry runs and policy errors stay cheap and side-effect free.
+    fn gate_mutating_call(&self) -> Result<()> {
+        if self.paths.pause_flag_file().exists() {
+            return Err(VisionError::PolicyDenied(
+                "desktop automation is paused by user kill-switch (`shellmind-vision resume` to re-enable)"
+                    .into(),
+            ));
+        }
+        let mut times = self.mutation_times.lock();
+        let now = Instant::now();
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= MUTATION_RATE_WINDOW)
+        {
+            times.pop_front();
+        }
+        if times.len() >= self.policy.max_actions_per_sec as usize {
+            return Err(VisionError::PolicyDenied(format!(
+                "input rate limit exceeded: more than {} mutating calls within 1s",
+                self.policy.max_actions_per_sec
+            )));
+        }
+        times.push_back(now);
+        Ok(())
+    }
+
+    /// Appends one redacted audit record for a finished mutating tool call. Extracts only
+    /// structural metadata (`window_id`, `ref`, `mode`, `dry_run`) from the result; text
+    /// payloads are represented solely by `text_chars` with `redacted: true`.
+    fn audit_mutating_call(
+        &self,
+        session_id: Option<&str>,
+        tool: &str,
+        text_chars: Option<usize>,
+        result: Option<&Value>,
+        error: Option<&VisionError>,
+    ) {
+        if !self.policy.audit_log_enabled {
+            return;
+        }
+        let mut event = AuditEvent::new(session_id, tool);
+        if let Some(chars) = text_chars {
+            event = event.with_text_chars(chars);
+        }
+        if let Some(result) = result {
+            {
+                event.ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                event.dry_run = result
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                event.mode = result
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                event.ref_id = result.get("ref").and_then(Value::as_str).map(str::to_owned);
+                event.target_window = result
+                    .get("window")
+                    .and_then(|w| w.get("window_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        result
+                            .get("window_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+            }
+        }
+        if let Some(err) = error {
+            event.ok = false;
+            event.error_code = Some(
+                serde_json::to_value(err.code())
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "UNKNOWN".into()),
+            );
+        }
+        if let Err(report) = self.audit.append(&event) {
+            tracing::warn!("audit trail write failed: {report}");
         }
     }
 
@@ -262,10 +376,43 @@ impl McpRuntime {
             "screenshot" => self.handle_screenshot(parse(args)?).await,
             "clipboard_read" => self.handle_clipboard_read(parse(args)?).await,
             "batch_actions" => self.handle_batch_actions(session_id, parse(args)?).await,
-            other => self
-                .dispatch_tool_value(session_id, other, args)
-                .await
-                .map(ToolCallOutput::text),
+            other => {
+                let is_mutating = MUTATING_TOOLS.contains(&other);
+                if is_mutating {
+                    self.gate_mutating_call()?;
+                }
+                let text_chars = if is_mutating && TEXT_BEARING_TOOLS.contains(&other) {
+                    args.get("text")
+                        .and_then(Value::as_str)
+                        .map(|t| t.chars().count())
+                } else {
+                    None
+                };
+                let outcome = self.dispatch_tool_value(session_id, other, args).await;
+                if is_mutating {
+                    match &outcome {
+                        Ok(value) => {
+                            self.audit_mutating_call(
+                                session_id,
+                                other,
+                                text_chars,
+                                Some(value),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            self.audit_mutating_call(
+                                session_id,
+                                other,
+                                text_chars,
+                                None,
+                                Some(err),
+                            );
+                        }
+                    }
+                }
+                outcome.map(ToolCallOutput::text)
+            }
         }
     }
 
@@ -360,7 +507,16 @@ impl McpRuntime {
             }
             "close_window" => {
                 let a: WindowIdArgs = parse(args)?;
-                self.authorize_window(Some(&a.window_id), false).await?;
+                let win = self
+                    .authorize_window(Some(&a.window_id), false)
+                    .await?
+                    .ok_or_else(|| VisionError::WindowNotFound(a.window_id.clone()))?;
+                if self.policy.is_protected_shell(&win.app_id, &win.title) {
+                    return Err(VisionError::PolicyDenied(format!(
+                        "refusing to close OS desktop-shell process '{}' ({})",
+                        win.app_id, win.title
+                    )));
+                }
                 self.backend.windows().close_window(&a.window_id).await?;
                 Ok(json!({ "ok": true, "window_id": a.window_id }))
             }
@@ -455,9 +611,32 @@ impl McpRuntime {
                 let a: PressKeyArgs = parse(args)?;
                 self.authorize_focused().await?;
                 let chord = KeyChord {
-                    modifiers: a.modifiers,
-                    key: a.key,
+                    modifiers: a.modifiers.clone(),
+                    key: a.key.clone(),
                 };
+                let canonical = {
+                    let mut parts: Vec<String> = a
+                        .modifiers
+                        .iter()
+                        .map(|m| {
+                            match m {
+                                Modifier::Mod => "mod",
+                                Modifier::Ctrl => "ctrl",
+                                Modifier::Shift => "shift",
+                                Modifier::Alt => "alt",
+                                Modifier::Super => "super",
+                            }
+                            .to_string()
+                        })
+                        .collect();
+                    parts.push(a.key.to_lowercase());
+                    normalize_chord_str(&parts.join("+"))
+                };
+                if self.policy.is_blocked_chord(&canonical) {
+                    return Err(VisionError::PolicyDenied(format!(
+                        "key chord '{canonical}' is blocked by safety policy"
+                    )));
+                }
                 if a.dry_run {
                     return Ok(json!({
                         "ok": true,
@@ -1501,9 +1680,12 @@ impl McpRuntime {
         session_id: Option<&str>,
         args: BatchActionsArgs,
     ) -> Result<ToolCallOutput> {
-        if args.steps.len() > MAX_BATCH_STEPS {
+        let hard_cap = args.steps.len() > MAX_BATCH_STEPS;
+        let policy_cap = args.steps.len() > self.policy.max_batch_steps;
+        if hard_cap || policy_cap {
             return Err(VisionError::InvalidInput(format!(
-                "batch_actions accepts at most {MAX_BATCH_STEPS} steps (got {})",
+                "batch_actions accepts at most {} steps (got {})",
+                self.policy.max_batch_steps.min(MAX_BATCH_STEPS),
                 args.steps.len()
             )));
         }
@@ -1652,6 +1834,11 @@ impl McpRuntime {
             .unwrap_or(self.policy.max_clipboard_bytes)
             .min(self.policy.max_clipboard_bytes);
         let content = self.backend.clipboard().read(cap).await?;
+        if matches!(content, ClipboardContent::Concealed) && self.policy.redact_passwords {
+            return Err(VisionError::PolicyDenied(
+                "clipboard contains concealed password-manager content".into(),
+            ));
+        }
         let ClipboardContent::ImagePng {
             width,
             height,

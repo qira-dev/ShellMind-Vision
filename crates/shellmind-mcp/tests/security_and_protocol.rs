@@ -1179,3 +1179,285 @@ async fn clipboard_image_returns_native_block_and_ocr_when_requested() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn kill_switch_rate_limiter_shell_close_and_chord_guards_fail_closed() {
+    use shellmind_core::{ErrorCode, IdSpace, LogicalRect, WindowInfo};
+    use shellmind_platform::WindowManager;
+
+    let base = std::env::temp_dir().join(format!("smv-kill-switch-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let backend = Arc::new(MockPlatformBackend::new());
+    backend.add_window(WindowInfo {
+        window_id: "win-shell".into(),
+        id_space: IdSpace::Mock,
+        pid: 31337,
+        app_id: "org.gnome.Shell".into(),
+        title: "GNOME Shell".into(),
+        focused: false,
+        minimized: false,
+        monitor_id: Some("mon-primary".into()),
+        bounds: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
+    });
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths.clone(),
+        "test-binary-sha256".into(),
+    );
+
+    // 1. Kill switch: pause blocks every mutating tool, read-only tools keep working.
+    shellmind_core::paths::write_restricted_file(&paths.pause_flag_file(), b"paused").unwrap();
+    let err = runtime
+        .call_tool("click", json!({ "x": 100.0, "y": 100.0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PolicyDenied);
+    assert!(
+        err.to_string().contains("kill-switch"),
+        "error must name the kill-switch: {err}"
+    );
+    for tool in [
+        ("type_text", json!({ "text": "x" })),
+        ("press_key", json!({ "key": "Return" })),
+        ("clipboard_write", json!({ "text": "x" })),
+        (
+            "move_window",
+            json!({ "window_id": "win-1", "x": 0.0, "y": 0.0 }),
+        ),
+        (
+            "a11y_invoke_node",
+            json!({
+                "handle_id": "mock://win-1/btn-sign-in",
+                "pid": 1001,
+                "expect_name": "Sign In",
+                "expect_role": "button",
+                "action": "press"
+            }),
+        ),
+    ] {
+        assert!(
+            runtime.call_tool(tool.0, tool.1).await.is_err(),
+            "{} must fail while paused",
+            tool.0
+        );
+    }
+    assert!(
+        runtime.call_tool("list_windows", json!({})).await.is_ok(),
+        "read-only tools must keep working while paused"
+    );
+    // dry_run is also gated (it precedes validation) — kill-switch wins in every state.
+    assert!(
+        runtime
+            .call_tool("type_text", json!({ "text": "x", "dry_run": true }))
+            .await
+            .is_err()
+    );
+    assert!(
+        std::fs::remove_file(paths.pause_flag_file()).is_ok(),
+        "resume must remove the flag"
+    );
+    assert!(
+        runtime
+            .call_tool("click", json!({ "x": 150.0, "y": 150.0 }))
+            .await
+            .is_ok()
+    );
+
+    // 2. Rate limiter: > 20 mutating calls within the 1s window are denied (sliding).
+    // Drain the sliding window first so earlier gate calls don't count against this phase.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    for _ in 0..20 {
+        runtime
+            .call_tool("scroll", json!({ "x": 500.0, "y": 380.0, "delta_y": 1.0 }))
+            .await
+            .unwrap();
+    }
+    let err = runtime
+        .call_tool("scroll", json!({ "x": 500.0, "y": 380.0, "delta_y": 1.0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PolicyDenied);
+    assert!(
+        err.to_string().contains("rate limit"),
+        "error must name the rate limiter: {err}"
+    );
+    // Read-only traffic is never rate limited even while mutations are.
+    assert!(runtime.call_tool("list_monitors", json!({})).await.is_ok());
+    // Window advances and the limiter admits new mutations again.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(
+        runtime
+            .call_tool("scroll", json!({ "x": 500.0, "y": 380.0, "delta_y": 1.0 }))
+            .await
+            .is_ok()
+    );
+
+    // 3. Protected shell: close_window against the desktop shell is denied.
+    let err = runtime
+        .call_tool("close_window", json!({ "window_id": "win-shell" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PolicyDenied);
+    assert!(err.to_string().contains("desktop-shell"));
+    // A normal window still closes.
+    assert!(
+        runtime
+            .call_tool("close_window", json!({ "window_id": "win-2" }))
+            .await
+            .is_ok()
+    );
+
+    // 4. Blocked chords: ctrl+alt+delete is denied for press_key.
+    for args in [
+        json!({ "modifiers": ["ctrl", "alt"], "key": "delete" }),
+        json!({ "modifiers": ["ctrl", "alt"], "key": "Delete" }),
+        json!({ "modifiers": ["alt", "ctrl"], "key": "Delete" }),
+    ] {
+        let err = runtime.call_tool("press_key", args).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PolicyDenied);
+        assert!(err.to_string().contains("blocked"));
+    }
+    // An allowed chord still passes.
+    assert!(
+        runtime
+            .call_tool("press_key", json!({ "modifiers": ["ctrl"], "key": "c" }))
+            .await
+            .is_ok()
+    );
+
+    // 5. Policy batch cap: steps beyond SafetyPolicy::max_batch_steps are rejected.
+    let steps: Vec<Value> = (0..51)
+        .map(|i| json!({ "tool": "scroll", "args": { "x": 1.0 + f64::from(i), "y": 2.0 } }))
+        .collect();
+    let err = runtime
+        .call_tool("batch_actions", json!({ "steps": steps }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert!(err.to_string().contains("at most 50"));
+
+    // Nothing was mutated by the denied calls (shell window still present).
+    let windows = backend.list_windows().await.unwrap();
+    assert!(
+        windows.iter().any(|w| w.window_id == "win-shell"),
+        "protected shell must never be closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn audit_jsonl_never_logs_typed_text_or_passwords() {
+    use shellmind_core::{ErrorCode, IdSpace, LogicalRect, WindowInfo};
+
+    const SECRET: &str = "hunter2-super-secret-password";
+    let base = std::env::temp_dir().join(format!("smv-audit-mcp-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let backend = Arc::new(MockPlatformBackend::new());
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths.clone(),
+        "test-binary-sha256".into(),
+    );
+
+    // Register the snapshot so @e2 resolves for the hardware-input fill path.
+    let _obs = runtime
+        .call_tool("observe_ui", json!({ "window_id": "win-1" }))
+        .await
+        .unwrap();
+    let fill = runtime
+        .call_tool(
+            "fill",
+            json!({ "ref": "@e2", "text": SECRET, "background": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fill["mode"], "hardware_input");
+    let _ = runtime
+        .call_tool("type_text", json!({ "text": SECRET }))
+        .await
+        .unwrap();
+    let _ = runtime
+        .call_tool("clipboard_write", json!({ "text": SECRET }))
+        .await
+        .unwrap();
+
+    // A denied mutating call is also audited with its error code.
+    backend.add_window(WindowInfo {
+        window_id: "win-vault".into(),
+        id_space: IdSpace::Mock,
+        pid: 4242,
+        app_id: "org.keepassxc.KeePassXC".into(),
+        title: "Vault".into(),
+        focused: true,
+        minimized: false,
+        monitor_id: Some("mon-primary".into()),
+        bounds: LogicalRect::new(700.0, 700.0, 200.0, 150.0),
+    });
+    let denied = runtime
+        .call_tool("type_text", json!({ "text": "probe" }))
+        .await;
+    assert_eq!(denied.unwrap_err().code(), ErrorCode::PolicyDenied);
+
+    let audit_logger = shellmind_core::AuditLogger::new(paths.logs_dir.clone());
+    let lines = audit_logger.read_today().unwrap();
+    assert_eq!(
+        lines.len(),
+        4,
+        "one line per mutating call: {}",
+        lines.join("\n")
+    );
+
+    // STRICT PRIVACY: the secret text must appear nowhere in the trail.
+    let raw = lines.join("\n");
+    assert!(
+        !raw.contains(SECRET),
+        "audit trail leaked typed text: {raw}"
+    );
+    assert!(!raw.contains("hunter2"));
+
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // fill + type_text + clipboard_write record text_chars with redacted: true.
+    for tool in ["fill", "type_text", "clipboard_write"] {
+        let record = records
+            .iter()
+            .find(|r| r["tool"] == tool)
+            .unwrap_or_else(|| panic!("missing audit record for {tool}"));
+        assert_eq!(record["ok"], true);
+        assert_eq!(
+            record["text_chars"].as_u64().unwrap(),
+            SECRET.chars().count() as u64,
+            "{tool} must record char count only"
+        );
+        assert_eq!(record["redacted"], true);
+        assert!(record["ts"].as_str().unwrap().contains('T'));
+    }
+    // The denied type_text record carries the policy error code and no ok:true.
+    let denied_record = records
+        .iter()
+        .find(|r| r["tool"] == "type_text" && r["ok"] == false)
+        .expect("denied call must be audited");
+    assert_eq!(denied_record["error_code"], "POLICY_DENIED");
+
+    // Audit files are 0600 on Unix and never contain base64/pixels.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let audit_file = paths
+            .logs_dir
+            .join(shellmind_core::AuditLogger::audit_file_for_day(&day));
+        let mode = std::fs::metadata(&audit_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(!raw.to_lowercase().contains("base64"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

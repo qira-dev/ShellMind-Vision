@@ -2,6 +2,7 @@
 //! UI delta diffing, RAII input-release guard, safety policies, and bounded caching
 //! for ShellMind Vision.
 
+pub mod audit;
 pub mod cache;
 pub mod coords;
 pub mod diff;
@@ -12,6 +13,7 @@ pub mod paths;
 pub mod policy;
 pub mod refs;
 
+pub use audit::{AuditEvent, AuditLogger};
 pub use cache::{CacheKey, FileOcrCache, FrameCache, sha256_hex};
 pub use coords::{
     CaptureTransform, LogicalPoint, LogicalRect, MonitorInfo, NormalizedPoint, PhysicalPoint,
@@ -29,6 +31,6 @@ pub use model::{
 pub use paths::AppPaths;
 pub use policy::{
     MAX_HTTP_BODY_BYTES, MAX_IMAGE_BYTES, MAX_SVG_BYTES, PASSWORD_MASK, SafetyPolicy,
-    read_regular_file_bounded, validate_regular_file,
+    normalize_chord_str, read_regular_file_bounded, validate_regular_file,
 };
 pub use refs::{ElementFingerprint, RefEntry, RefRegistry};

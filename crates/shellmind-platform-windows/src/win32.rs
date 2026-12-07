@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use std::ffi::CStr;
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
     ShowWindow, WINDOWPLACEMENT, WM_CLOSE,
 };
+use windows::core::PCSTR;
 use windows::core::PWSTR;
 
 use crate::mapping::{format_hwnd_id, key_name_to_vk, parse_hwnd_id, to_virtual_desktop_abs};
@@ -1003,6 +1005,39 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
         "launched '{}' but no new window appeared within {}ms",
         entry.app_id, timeout_ms
     )))
+}
+
+/// Returns true when the clipboard carries a password-manager concealment marker registered
+/// via `RegisterClipboardFormatA` (`ExcludeClipboardContentFromMonitorProcessing` or
+/// `CanIncludeInClipboardHistory`). Content bytes are never opened or copied.
+pub fn clipboard_has_concealed_marker() -> bool {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatA,
+    };
+
+    const MARKERS: [&CStr; 2] = [
+        c"ExcludeClipboardContentFromMonitorProcessing",
+        c"CanIncludeInClipboardHistory",
+    ];
+    unsafe {
+        let formats: Vec<u32> = MARKERS
+            .iter()
+            .map(|name| RegisterClipboardFormatA(PCSTR(name.as_ptr().cast())))
+            .collect();
+        if formats.iter().any(|f| *f == 0) {
+            return false;
+        }
+        // IsClipboardFormatAvailable works without opening the clipboard; the explicit
+        // open/close pair keeps behavior uniform across Windows versions.
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let present = formats
+            .iter()
+            .any(|f| IsClipboardFormatAvailable(*f).is_ok());
+        let _ = CloseClipboard();
+        present
+    }
 }
 
 pub fn read_clipboard(max_bytes: usize) -> Result<ClipboardContent> {

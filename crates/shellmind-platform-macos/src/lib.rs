@@ -203,9 +203,14 @@ mod backend {
     #[async_trait]
     impl ClipboardProvider for MacosPlatformBackend {
         async fn read(&self, max_bytes: usize) -> Result<ClipboardContent> {
-            tokio::task::spawn_blocking(move || quartz::read_clipboard(max_bytes))
-                .await
-                .map_err(|e| VisionError::Internal(format!("clipboard join: {e}")))?
+            tokio::task::spawn_blocking(move || {
+                if quartz::clipboard_has_concealed_marker() {
+                    return Ok(ClipboardContent::Concealed);
+                }
+                quartz::read_clipboard(max_bytes)
+            })
+            .await
+            .map_err(|e| VisionError::Internal(format!("clipboard join: {e}")))?
         }
 
         async fn write_text(&self, text: &str) -> Result<()> {
