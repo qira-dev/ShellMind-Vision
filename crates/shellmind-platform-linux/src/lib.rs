@@ -39,14 +39,16 @@ mod backend {
     };
 
     use crate::{
-        a11y, capture, clipboard, input, launcher, monitors, portal_input::PortalInputManager,
-        session::LinuxSession, wm,
+        a11y, capture, clipboard, input, launcher, monitors,
+        portal_input::PortalInputManager,
+        session::{LinuxSession, is_recoverable_session_error},
+        wm,
     };
 
     /// First-class 100% Pure-Rust Linux implementation of [`PlatformBackend`].
     #[derive(Debug)]
     pub struct LinuxPlatformBackend {
-        session: LinuxSession,
+        session: parking_lot::RwLock<LinuxSession>,
         portal_input: PortalInputManager,
     }
 
@@ -59,54 +61,127 @@ mod backend {
     impl LinuxPlatformBackend {
         pub fn new() -> Self {
             Self {
-                session: LinuxSession::discover(),
+                session: parking_lot::RwLock::new(LinuxSession::discover()),
                 portal_input: PortalInputManager::new(),
             }
         }
 
-        pub fn session(&self) -> &LinuxSession {
-            &self.session
+        /// Returns a snapshot clone of the currently cached desktop session.
+        pub fn current_session(&self) -> LinuxSession {
+            self.session.read().clone()
+        }
+
+        /// Re-discovers the live desktop-session endpoints (compositor restart, D-Bus
+        /// reconnection, Wayland socket rotation) and caches them.
+        pub fn refresh_session(&self) -> LinuxSession {
+            let fresh = LinuxSession::discover();
+            *self.session.write() = fresh.clone();
+            fresh
+        }
+
+        /// Runs a session-dependent operation; when the first attempt fails with a recoverable
+        /// stale-endpoint error, refreshes the cached session and retries exactly once.
+        pub(crate) async fn retry_on_session_error<T, F, Fut>(&self, mut op: F) -> Result<T>
+        where
+            T: Send,
+            F: FnMut(&LinuxSession) -> Fut + Send,
+            Fut: std::future::Future<Output = Result<T>> + Send,
+        {
+            let session = self.current_session();
+            match op(&session).await {
+                Err(err) if is_recoverable_session_error(&err) => {
+                    let fresh = self.refresh_session();
+                    op(&fresh).await
+                }
+                other => other,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn replace_cached_session(&self, session: LinuxSession) {
+            *self.session.write() = session;
         }
     }
 
     #[async_trait]
     impl MonitorProvider for LinuxPlatformBackend {
         async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
-            monitors::list_monitors(&self.session).await
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                async move { monitors::list_monitors(&session).await }
+            })
+            .await
         }
     }
 
     #[async_trait]
     impl WindowManager for LinuxPlatformBackend {
         async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-            wm::list_windows(&self.session).await
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                async move { wm::list_windows(&session).await }
+            })
+            .await
         }
 
         async fn focused_window(&self) -> Result<Option<WindowInfo>> {
-            wm::focused_window(&self.session).await
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                async move { wm::focused_window(&session).await }
+            })
+            .await
         }
 
         async fn activate_window(&self, window_id: &str) -> Result<()> {
-            wm::activate_window(&self.session, window_id).await
+            let window_id = window_id.to_string();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let window_id = window_id.clone();
+                async move { wm::activate_window(&session, &window_id).await }
+            })
+            .await
         }
 
         async fn move_window(&self, window_id: &str, x: f64, y: f64) -> Result<()> {
-            wm::move_window(&self.session, window_id, x, y).await
+            let window_id = window_id.to_string();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let window_id = window_id.clone();
+                async move { wm::move_window(&session, &window_id, x, y).await }
+            })
+            .await
         }
 
         async fn resize_window(&self, window_id: &str, width: f64, height: f64) -> Result<()> {
-            wm::resize_window(&self.session, window_id, width, height).await
+            let window_id = window_id.to_string();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let window_id = window_id.clone();
+                async move { wm::resize_window(&session, &window_id, width, height).await }
+            })
+            .await
         }
 
         async fn close_window(&self, window_id: &str) -> Result<()> {
-            wm::close_window(&self.session, window_id).await
+            let window_id = window_id.to_string();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let window_id = window_id.clone();
+                async move { wm::close_window(&session, &window_id).await }
+            })
+            .await
         }
     }
 
     #[async_trait]
     impl ScreenCapturer for LinuxPlatformBackend {
         async fn capture(&self, target: CaptureTarget) -> Result<CapturedFrame> {
-            capture::capture_frame(&self.session, target).await
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let target = target.clone();
+                async move { capture::capture_frame(&session, target).await }
+            })
+            .await
         }
     }
 
@@ -117,7 +192,15 @@ mod backend {
             window_id: Option<&str>,
             options: &A11yWalkOptions,
         ) -> Result<A11yWalkResult> {
-            a11y::walk_a11y_tree(&self.session, window_id, options).await
+            let window_id = window_id.map(str::to_owned);
+            let options = options.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let window_id = window_id.clone();
+                let options = options.clone();
+                async move { a11y::walk_a11y_tree(&session, window_id.as_deref(), &options).await }
+            })
+            .await
         }
 
         async fn invoke_node(
@@ -126,7 +209,17 @@ mod backend {
             fingerprint: &ElementFingerprint,
             action: A11yAction,
         ) -> Result<()> {
-            a11y::invoke_a11y_node(&self.session, handle, fingerprint, action).await
+            let handle = handle.clone();
+            let fingerprint = fingerprint.clone();
+            let action = action.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let handle = handle.clone();
+                let fingerprint = fingerprint.clone();
+                let action = action.clone();
+                async move { a11y::invoke_a11y_node(&session, &handle, &fingerprint, action).await }
+            })
+            .await
         }
     }
 
@@ -139,19 +232,27 @@ mod backend {
             kind: ClickKind,
             modifiers: &[Modifier],
         ) -> Result<()> {
-            input::click(
-                &self.session,
-                &self.portal_input,
-                point,
-                button,
-                kind,
-                modifiers,
-            )
+            let portal = self.portal_input.clone();
+            let modifiers = modifiers.to_vec();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                let modifiers = modifiers.clone();
+                async move {
+                    input::click(&session, &portal, point, button, kind, &modifiers).await
+                }
+            })
             .await
         }
 
         async fn move_cursor(&self, point: LogicalPoint) -> Result<()> {
-            input::move_cursor(&self.session, &self.portal_input, point).await
+            let portal = self.portal_input.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                async move { input::move_cursor(&session, &portal, point).await }
+            })
+            .await
         }
 
         async fn drag(
@@ -161,38 +262,60 @@ mod backend {
             button: MouseButton,
             duration_ms: u64,
         ) -> Result<()> {
-            input::drag(
-                &self.session,
-                &self.portal_input,
-                from,
-                to,
-                button,
-                duration_ms,
-            )
+            let portal = self.portal_input.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                async move { input::drag(&session, &portal, from, to, button, duration_ms).await }
+            })
             .await
         }
 
         async fn scroll(&self, point: LogicalPoint, delta_x: f64, delta_y: f64) -> Result<()> {
-            input::scroll(&self.session, &self.portal_input, point, delta_x, delta_y).await
+            let portal = self.portal_input.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                async move { input::scroll(&session, &portal, point, delta_x, delta_y).await }
+            })
+            .await
         }
 
         async fn type_text(&self, text: &str) -> Result<()> {
-            input::type_text(&self.session, &self.portal_input, text).await
+            let portal = self.portal_input.clone();
+            let text = text.to_string();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                let text = text.clone();
+                async move { input::type_text(&session, &portal, &text).await }
+            })
+            .await
         }
 
         async fn press_key(&self, chord: &KeyChord) -> Result<()> {
-            input::press_key(&self.session, &self.portal_input, chord).await
+            let portal = self.portal_input.clone();
+            let chord = chord.clone();
+            self.retry_on_session_error(|session: &LinuxSession| {
+                let session = session.clone();
+                let portal = portal.clone();
+                let chord = chord.clone();
+                async move { input::press_key(&session, &portal, &chord).await }
+            })
+            .await
         }
     }
 
     #[async_trait]
     impl AppLauncher for LinuxPlatformBackend {
         async fn list_apps(&self) -> Result<Vec<AppInfo>> {
-            Ok(launcher::list_installed_apps_with_status(&self.session).await)
+            let session = self.current_session();
+            Ok(launcher::list_installed_apps_with_status(&session).await)
         }
 
         async fn launch_app(&self, app_id: &str, timeout_ms: u64) -> Result<WindowInfo> {
-            launcher::launch_allowlisted_app(&self.session, app_id, timeout_ms).await
+            let session = self.current_session();
+            launcher::launch_allowlisted_app(&session, app_id, timeout_ms).await
         }
     }
 
@@ -219,16 +342,16 @@ mod backend {
     #[async_trait]
     impl PlatformBackend for LinuxPlatformBackend {
         fn capabilities(&self) -> PlatformCapabilities {
+            let session = self.current_session();
             PlatformCapabilities {
                 os: "linux".into(),
-                display_server: self.session.display_server_label(),
+                display_server: session.display_server_label(),
                 zero_copy_capture: false,
                 occluded_window_capture: false,
-                background_a11y_invoke: self.session.dbus_address.is_some(),
+                background_a11y_invoke: session.dbus_address.is_some(),
                 native_ocr: false,
                 native_ocr_languages: vec![],
-                unicode_input: self.session.dbus_address.is_some()
-                    || self.session.x11_display.is_some(),
+                unicode_input: session.dbus_address.is_some() || session.x11_display.is_some(),
                 clipboard_image: false,
             }
         }
@@ -268,12 +391,11 @@ mod backend {
         async fn doctor(&self) -> DoctorReport {
             let mut checks = Vec::new();
             let mut all_ok = true;
+            let session = self.current_session();
 
             checks.push(DoctorCheck {
                 name: "display_session".into(),
-                status: if self.session.wayland_display.is_some()
-                    || self.session.x11_display.is_some()
-                {
+                status: if session.wayland_display.is_some() || session.x11_display.is_some() {
                     CheckStatus::Ok
                 } else {
                     all_ok = false;
@@ -281,14 +403,14 @@ mod backend {
                 },
                 detail: format!(
                     "{} (uid={}, dbus={})",
-                    self.session.display_server_label(),
-                    self.session.uid,
-                    self.session.dbus_address.as_deref().unwrap_or("none")
+                    session.display_server_label(),
+                    session.uid,
+                    session.dbus_address.as_deref().unwrap_or("none")
                 ),
                 remediation: None,
             });
 
-            match monitors::list_monitors(&self.session).await {
+            match monitors::list_monitors(&session).await {
                 Ok(mons) => checks.push(DoctorCheck {
                     name: "monitors".into(),
                     status: CheckStatus::Ok,
@@ -306,7 +428,7 @@ mod backend {
                 }
             }
 
-            match a11y::connect_a11y_bus(&self.session).await {
+            match a11y::connect_a11y_bus(&session).await {
                 Ok(_) => checks.push(DoctorCheck {
                     name: "atspi2_dbus".into(),
                     status: CheckStatus::Ok,

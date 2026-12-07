@@ -2184,6 +2184,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "image",
+ "parking_lot",
  "serde",
  "serde_json",
  "shellmind-core",

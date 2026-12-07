@@ -259,6 +259,17 @@ pub struct UiSnapshot {
     pub frame_sha256: Option<String>,
     pub truncated: bool,
     pub timed_out: bool,
+    /// True when the target is an Electron/Chromium app whose accessibility tree is still
+    /// warming up after a cold start (the single bounded adaptive retry was exhausted and the
+    /// tree remained near-empty).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub a11y_warming: bool,
+}
+
+/// Serde helper: omits boolean fields that are `false` from serialized snapshots.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Output encoding format for compact agent snapshots.
@@ -325,10 +336,6 @@ impl UiSnapshot {
                 #[serde(skip_serializing_if = "is_false")]
                 focused: bool,
                 xy: [i64; 2],
-            }
-            #[allow(clippy::trivially_copy_pass_by_ref)]
-            fn is_false(b: &bool) -> bool {
-                !*b
             }
 
             let entries: Vec<CompactEntry<'_>> = items
@@ -467,6 +474,7 @@ mod tests {
             frame_sha256: None,
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         };
 
         let compact = snap.to_compact(CompactFormat::Yaml, 20, 512);

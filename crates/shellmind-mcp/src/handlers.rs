@@ -42,6 +42,24 @@ const MAX_LAUNCH_TIMEOUT_MS: u64 = 60_000;
 const MAX_BATCH_STEPS: usize = 64;
 /// Maximum files allowed in a single `inspect_image_ocr` batch call.
 const MAX_INSPECT_FILES: usize = 64;
+/// A11y node count below which an Electron/Chromium target is considered to be warming up.
+const COLD_A11Y_MIN_NODES: usize = 5;
+/// Delay before the single bounded cold-start A11y retry.
+const COLD_A11Y_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Delay after `auto_focus` activation so the compositor can raise/restack the target window.
+const AUTO_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
+
+/// Returns true for Electron/Chromium-family app ids whose A11y tree is often empty right
+/// after process/window start until the renderer exposes its accessibility bridge.
+fn is_chromium_or_electron_app(app_id: &str) -> bool {
+    let app = app_id.to_ascii_lowercase();
+    [
+        "code", "electron", "chrome", "chromium", "brave", "edge", "slack", "discord", "cursor",
+        "windsurf", "obsidian", "notion", "spotify", "figma", "webview2",
+    ]
+    .iter()
+    .any(|needle| app.contains(needle))
+}
 
 /// Shared runtime state connecting MCP JSON-RPC calls to the native `PlatformBackend`,
 /// `@eN` `RefRegistry`, `SafetyPolicy`, `OcrRouter`, and bounded caches.
@@ -55,6 +73,10 @@ pub struct McpRuntime {
     pub paths: AppPaths,
     pub binary_sha256: String,
     pub runtime_mode: String,
+    /// Global async serialization lock for mutating hardware input so concurrent agents can
+    /// never interleave clicks/drags/keystrokes mid-gesture. Read-only observation tools
+    /// never acquire this lock and stay fully parallel.
+    pub input_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for McpRuntime {
@@ -91,6 +113,7 @@ impl McpRuntime {
             paths,
             binary_sha256,
             runtime_mode,
+            input_mutex: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -133,6 +156,7 @@ impl McpRuntime {
                     "element_count": latest.elements.len(),
                     "truncated": latest.truncated,
                     "timed_out": latest.timed_out,
+                    "a11y_warming": latest.a11y_warming,
                     "compact": compact
                 }))
             }
@@ -283,6 +307,7 @@ impl McpRuntime {
                 self.authorize_point(from).await?;
                 self.authorize_point(to).await?;
                 let duration_ms = a.duration_ms.min(MAX_DRAG_DURATION_MS);
+                let _input_lock = self.input_mutex.lock().await;
                 self.backend
                     .input()
                     .drag(from, to, a.button, duration_ms)
@@ -294,6 +319,7 @@ impl McpRuntime {
                 let pt = LogicalPoint::new(a.x, a.y);
                 pt.validate()?;
                 self.authorize_point(pt).await?;
+                let _input_lock = self.input_mutex.lock().await;
                 self.backend
                     .input()
                     .scroll(pt, a.delta_x, a.delta_y)
@@ -303,6 +329,7 @@ impl McpRuntime {
             "type_text" => {
                 let a: TypeTextArgs = parse(args)?;
                 self.authorize_focused().await?;
+                let _input_lock = self.input_mutex.lock().await;
                 self.backend.input().type_text(&a.text).await?;
                 Ok(json!({ "ok": true, "chars": a.text.chars().count() }))
             }
@@ -313,6 +340,7 @@ impl McpRuntime {
                     modifiers: a.modifiers,
                     key: a.key,
                 };
+                let _input_lock = self.input_mutex.lock().await;
                 self.backend.input().press_key(&chord).await?;
                 Ok(json!({ "ok": true, "chord": chord }))
             }
@@ -517,13 +545,14 @@ impl McpRuntime {
         Ok(())
     }
 
-    async fn authorize_capture_target(&self, target: &CaptureTarget) -> Result<()> {
+    async fn authorize_capture_target(&self, target: &CaptureTarget) -> Result<Option<WindowInfo>> {
         match target {
             CaptureTarget::Window { window_id } => {
-                self.authorize_window(Some(window_id), false).await?;
+                self.authorize_window(Some(window_id), false).await
             }
             CaptureTarget::FullDesktop => {
                 self.authorize_window(None, true).await?;
+                Ok(None)
             }
             CaptureTarget::Monitor { monitor_id } => {
                 let windows = self.backend.windows().list_windows().await?;
@@ -535,6 +564,7 @@ impl McpRuntime {
                         self.policy.check_app_allowed(&win.app_id, &win.title)?;
                     }
                 }
+                Ok(None)
             }
             CaptureTarget::Region { rect } => {
                 rect.validate()?;
@@ -544,12 +574,51 @@ impl McpRuntime {
                         self.policy.check_app_allowed(&win.app_id, &win.title)?;
                     }
                 }
+                Ok(None)
             }
         }
+    }
+
+    /// Fails closed with `WINDOW_OCCLUDED` when the compositor cannot faithfully capture a
+    /// specific window that is minimized (or, on composited-desktop Wayland capture, not
+    /// focused), unless the caller opted into `auto_focus` to raise/focus it first.
+    async fn ensure_window_capturable(&self, win: &WindowInfo, auto_focus: bool) -> Result<()> {
+        let caps = self.backend.capabilities();
+        if caps.occluded_window_capture {
+            return Ok(());
+        }
+        // Wayland portals capture the composited desktop, so an unfocused window can be hidden
+        // behind another window even when it is not minimized.
+        let composited_desktop =
+            caps.display_server.contains("wayland") || caps.display_server.contains("xwayland");
+        let occluded = win.minimized || (composited_desktop && !win.focused);
+        if !occluded {
+            return Ok(());
+        }
+        if !auto_focus {
+            let reason = if win.minimized {
+                "minimized"
+            } else {
+                "not focused on a composited desktop"
+            };
+            return Err(VisionError::WindowOccluded(format!(
+                "window '{}' ({}) is {reason} on '{}'",
+                win.window_id, win.app_id, caps.display_server
+            )));
+        }
+        self.backend
+            .windows()
+            .activate_window(&win.window_id)
+            .await?;
+        tokio::time::sleep(AUTO_FOCUS_SETTLE_DELAY).await;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "internal capture pipeline mirrors the public tool argument surface"
+    )]
     async fn capture_snapshot(
         &self,
         session_id: Option<&str>,
@@ -559,11 +628,16 @@ impl McpRuntime {
         languages: &[String],
         ocr_engine: OcrEngineKind,
         register: bool,
+        auto_focus: bool,
     ) -> Result<(UiSnapshot, Option<CapturedFrame>)> {
         let need_frame = include_ocr || include_pixels;
         let target_window = self
             .authorize_window(window_id, need_frame && window_id.is_none())
             .await?;
+
+        if need_frame && let Some(ref win) = target_window {
+            self.ensure_window_capturable(win, auto_focus).await?;
+        }
 
         let frame = if need_frame {
             let capture_target = target_window
@@ -580,12 +654,32 @@ impl McpRuntime {
             .as_ref()
             .map(|w| w.window_id.as_str())
             .or(window_id);
+        let walk_options = A11yWalkOptions::default();
         let mut walk = self
             .backend
             .a11y()
-            .walk_tree(effective_wid, &A11yWalkOptions::default())
+            .walk_tree(effective_wid, &walk_options)
             .await?;
         self.policy.redact_a11y_node(&mut walk.root);
+
+        // Electron/Chromium renderers expose no A11y tree until their accessibility bridge
+        // warms up after cold start. Re-walk once, bounded, instead of reporting an empty UI.
+        let mut a11y_warming = false;
+        if let Some(ref win) = target_window
+            && is_chromium_or_electron_app(&win.app_id)
+            && walk.node_count < COLD_A11Y_MIN_NODES
+            && !walk.timed_out
+        {
+            tokio::time::sleep(COLD_A11Y_RETRY_DELAY).await;
+            let mut retried = self
+                .backend
+                .a11y()
+                .walk_tree(effective_wid, &walk_options)
+                .await?;
+            self.policy.redact_a11y_node(&mut retried.root);
+            a11y_warming = retried.node_count < COLD_A11Y_MIN_NODES;
+            walk = retried;
+        }
 
         let transform = if let Some(ref f) = frame {
             f.transform
@@ -666,6 +760,7 @@ impl McpRuntime {
             truncated: walk.truncated,
             timed_out: walk.timed_out,
             frame_sha256: frame.as_ref().map(|f| f.sha256.clone()),
+            a11y_warming,
         };
         // Post-fusion scrubbing: mask any OCR/fused element or OCR block overlapping a password input.
         self.policy.redact_snapshot(&mut snapshot);
@@ -690,6 +785,7 @@ impl McpRuntime {
                 &args.languages,
                 args.ocr_engine,
                 true,
+                args.auto_focus,
             )
             .await?;
 
@@ -740,7 +836,8 @@ impl McpRuntime {
             "elements_truncated": elements_truncated,
             "som_image_png_base64": som_image_png_base64,
             "truncated": snapshot.truncated || elements_truncated,
-            "timed_out": snapshot.timed_out
+            "timed_out": snapshot.timed_out,
+            "a11y_warming": snapshot.a11y_warming
         }))
     }
 
@@ -779,6 +876,7 @@ impl McpRuntime {
                 &args.languages,
                 OcrEngineKind::Auto,
                 true,
+                false,
             )
             .await?;
 
@@ -905,6 +1003,7 @@ impl McpRuntime {
                             &args.languages,
                             OcrEngineKind::Auto,
                             false,
+                            false,
                         )
                         .await?;
                     Some(baseline)
@@ -925,6 +1024,7 @@ impl McpRuntime {
                     need_pixels,
                     &args.languages,
                     OcrEngineKind::Auto,
+                    false,
                     false,
                 )
                 .await?;
@@ -1023,6 +1123,9 @@ impl McpRuntime {
         if !used_background {
             let pt = entry.element.logical_center;
             self.authorize_point(pt).await?;
+            // Hold the global input lock only around the hardware gesture and release it
+            // before the post-action verify snapshot so observation stays lock-free.
+            let _input_lock = self.input_mutex.lock().await;
             match args.action.as_str() {
                 "click" | "press" => {
                     self.backend
@@ -1067,6 +1170,7 @@ impl McpRuntime {
                     &[],
                     OcrEngineKind::Auto,
                     true,
+                    false,
                 )
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
@@ -1124,6 +1228,9 @@ impl McpRuntime {
         if !used_background {
             let pt = entry.element.logical_center;
             self.authorize_point(pt).await?;
+            // Hold the global input lock only around click/select-all/type and release it
+            // before the post-action verify snapshot so observation stays lock-free.
+            let _input_lock = self.input_mutex.lock().await;
             self.backend
                 .input()
                 .click(pt, MouseButton::Left, ClickKind::Single, &[])
@@ -1163,6 +1270,7 @@ impl McpRuntime {
                     &[],
                     OcrEngineKind::Auto,
                     true,
+                    false,
                 )
                 .await?;
             prev_snap.map(|p| compute_ui_diff(&p, &post))
@@ -1262,7 +1370,9 @@ impl McpRuntime {
 
     async fn handle_screenshot(&self, args: ScreenshotArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
-        self.authorize_capture_target(&target).await?;
+        if let Some(win) = self.authorize_capture_target(&target).await? {
+            self.ensure_window_capturable(&win, args.auto_focus).await?;
+        }
         let frame = self.backend.capture().capture(target).await?;
         let rgba = frame_to_rgba(&frame)?;
         let encoded = encode_rgba(&rgba, args.format)?;
@@ -1288,7 +1398,9 @@ impl McpRuntime {
 
     async fn handle_screenshot_and_ocr(&self, args: ScreenshotAndOcrArgs) -> Result<Value> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
-        self.authorize_capture_target(&target).await?;
+        if let Some(win) = self.authorize_capture_target(&target).await? {
+            self.ensure_window_capturable(&win, args.auto_focus).await?;
+        }
         let frame = self.backend.capture().capture(target).await?;
         let langs = resolve_effective_languages(
             &self.paths.models_dir(),
@@ -1562,6 +1674,7 @@ impl McpRuntime {
         };
         point.validate()?;
         self.authorize_point(point).await?;
+        let _input_lock = self.input_mutex.lock().await;
         self.backend
             .input()
             .click(point, args.button, args.kind, &args.modifiers)
@@ -1660,5 +1773,145 @@ fn parse_a11y_action(action: &str, value: Option<String>) -> Result<A11yAction> 
         other => Err(VisionError::InvalidInput(format!(
             "unsupported a11y action: {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use shellmind_core::{AppPaths, IdSpace, LogicalRect, SafetyPolicy, WindowInfo};
+    use shellmind_platform::MockPlatformBackend;
+
+    use super::*;
+
+    fn test_runtime(backend: Arc<MockPlatformBackend>, tag: &str) -> (McpRuntime, PathBuf) {
+        let base = std::env::temp_dir().join(format!("smv-handlers-{tag}-{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(&base);
+        paths.ensure_dirs().unwrap();
+        let runtime = McpRuntime::new(backend, SafetyPolicy::default(), paths, "test".into());
+        (runtime, base)
+    }
+
+    fn electron_window() -> WindowInfo {
+        WindowInfo {
+            window_id: "win-code".into(),
+            id_space: IdSpace::Mock,
+            pid: 7777,
+            app_id: "com.microsoft.VSCode".into(),
+            title: "main.rs - Visual Studio Code".into(),
+            focused: true,
+            minimized: false,
+            monitor_id: Some("mon-primary".into()),
+            bounds: LogicalRect::new(120.0, 90.0, 900.0, 600.0),
+        }
+    }
+
+    #[test]
+    fn chromium_family_app_ids_are_recognized_case_insensitively() {
+        for app in [
+            "code",
+            "Code",
+            "com.microsoft.VSCode",
+            "electron",
+            "Google-chrome",
+            "chromium-browser",
+            "Brave",
+            "msedge",
+            "Slack",
+            "discord",
+            "Cursor",
+            "Windsurf",
+            "obsidian",
+            "Notion",
+            "Spotify",
+            "Figma",
+            "msedgewebview2",
+        ] {
+            assert!(is_chromium_or_electron_app(app), "{app} must match");
+        }
+        for app in [
+            "org.shellmind.demo",
+            "org.mozilla.firefox",
+            "org.gnome.Terminal",
+        ] {
+            assert!(!is_chromium_or_electron_app(app), "{app} must not match");
+        }
+    }
+
+    #[tokio::test]
+    async fn electron_cold_a11y_triggers_single_bounded_retry_and_sets_warming_flag() {
+        // 1. Cold tree (1 node) then warmed tree (12 nodes): exactly one retry, no warming flag.
+        let backend = Arc::new(MockPlatformBackend::new());
+        backend.add_window(electron_window());
+        backend.set_a11y_walk_node_counts(vec![1, 12]);
+        let (runtime, base) = test_runtime(backend.clone(), "cold-warm");
+        let (snap, _) = runtime
+            .capture_snapshot(
+                None,
+                Some("win-code"),
+                false,
+                false,
+                &[],
+                OcrEngineKind::Auto,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.a11y_walk_call_count(), 2, "exactly one retry");
+        assert_eq!(snap.elements.len(), 12);
+        assert!(!snap.a11y_warming);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 2. Tree stays cold: exactly one retry (never a loop) and the warming flag is set.
+        let backend = Arc::new(MockPlatformBackend::new());
+        backend.add_window(electron_window());
+        backend.set_a11y_walk_node_counts(vec![1, 1]);
+        let (runtime, base) = test_runtime(backend.clone(), "cold-cold");
+        let (snap, _) = runtime
+            .capture_snapshot(
+                None,
+                Some("win-code"),
+                false,
+                false,
+                &[],
+                OcrEngineKind::Auto,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.a11y_walk_call_count(),
+            2,
+            "retry must be bounded to one"
+        );
+        assert_eq!(snap.elements.len(), 1);
+        assert!(snap.a11y_warming);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 3. Non-Electron target with the same cold tree: no retry at all.
+        let backend = Arc::new(MockPlatformBackend::new());
+        backend.set_a11y_walk_node_counts(vec![1, 12]);
+        let (runtime, base) = test_runtime(backend.clone(), "plain-app");
+        let (snap, _) = runtime
+            .capture_snapshot(
+                None,
+                Some("win-1"),
+                false,
+                false,
+                &[],
+                OcrEngineKind::Auto,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.a11y_walk_call_count(), 1);
+        assert_eq!(snap.elements.len(), 1);
+        assert!(!snap.a11y_warming);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -24,8 +24,9 @@ pub use ocr::{
     normalize_lang_code,
 };
 pub use preprocess::{
-    decode_image_bytes, encode_rgba, frame_to_rgba, load_image_file, preprocess_for_ocr,
-    rec709_saturation_channel, unsharp_mask_3x3,
+    DARK_MODE_MEDIAN_LUMA_THRESHOLD, OcrPreprocessResult, SMALL_CROP_MAX_DIM,
+    SMALL_CROP_UPSCALE_FACTOR, decode_image_bytes, encode_rgba, frame_to_rgba, load_image_file,
+    preprocess_for_ocr, preprocess_for_tesseract, rec709_saturation_channel, unsharp_mask_3x3,
 };
 pub use som::{render_som_overlay, render_som_overlay_png};
 pub use svg::{

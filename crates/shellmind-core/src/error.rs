@@ -12,6 +12,7 @@ pub enum ErrorCode {
     SecureInputActive,
     ScreenLocked,
     WindowNotFound,
+    WindowOccluded,
     StaleElementRef,
     OcrEngineFailed,
     ActionTimeoutUnknownState,
@@ -76,6 +77,9 @@ pub enum VisionError {
     #[error("window not found: {0}")]
     WindowNotFound(String),
 
+    #[error("window is minimized or occluded: {0}")]
+    WindowOccluded(String),
+
     #[error("stale or unknown element reference: {0}")]
     StaleElementRef(String),
 
@@ -132,6 +136,7 @@ impl VisionError {
             Self::SecureInputActive { .. } => ErrorCode::SecureInputActive,
             Self::ScreenLocked { .. } => ErrorCode::ScreenLocked,
             Self::WindowNotFound(_) => ErrorCode::WindowNotFound,
+            Self::WindowOccluded(_) => ErrorCode::WindowOccluded,
             Self::StaleElementRef(_) => ErrorCode::StaleElementRef,
             Self::OcrEngineFailed(_) => ErrorCode::OcrEngineFailed,
             Self::ActionTimeoutUnknownState(_) => ErrorCode::ActionTimeoutUnknownState,
@@ -153,6 +158,7 @@ impl VisionError {
         matches!(
             self,
             Self::WindowNotFound(_)
+                | Self::WindowOccluded(_)
                 | Self::StaleElementRef(_)
                 | Self::Timeout(_)
                 | Self::ActionTimeoutUnknownState(_)
@@ -173,6 +179,10 @@ impl VisionError {
                 "Focus left a password/secure terminal prompt before typing, or disable Secure Keyboard Entry.".to_string(),
             ),
             Self::ScreenLocked { .. } => Some("Unlock the desktop session before retrying.".to_string()),
+            Self::WindowOccluded(_) => Some(
+                "Target window is minimized or occluded on this compositor; pass auto_focus: true or activate_window first."
+                    .to_string(),
+            ),
             Self::StaleElementRef(_) => {
                 Some("Call observe_ui to refresh @eN element references.".to_string())
             }

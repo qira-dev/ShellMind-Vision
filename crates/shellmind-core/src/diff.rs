@@ -201,6 +201,7 @@ mod tests {
             frame_sha256: Some("hash-1".into()),
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         };
         let s2 = UiSnapshot {
             snapshot_id: "s2".into(),
@@ -215,6 +216,7 @@ mod tests {
             frame_sha256: Some("hash-2".into()),
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         };
 
         let diff = compute_ui_diff(&s1, &s2);
@@ -252,6 +254,7 @@ mod tests {
             frame_sha256: None,
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         };
         let s2 = UiSnapshot {
             snapshot_id: "s2".into(),
@@ -263,6 +266,7 @@ mod tests {
             frame_sha256: None,
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         };
         let diff = compute_ui_diff(&s1, &s2);
         assert!(diff.changed);

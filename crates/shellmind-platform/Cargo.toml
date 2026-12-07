@@ -18,6 +18,4 @@ parking_lot.workspace = true
 schemars.workspace = true
 serde.workspace = true
 shellmind-core.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true

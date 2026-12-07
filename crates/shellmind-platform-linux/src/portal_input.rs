@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use shellmind_core::paths::write_restricted_file;
 use shellmind_core::{AppPaths, LogicalPoint, LogicalRect, Result, VisionError};
@@ -14,6 +15,23 @@ use zbus::{Connection, MessageStream};
 
 use crate::monitors::list_monitors;
 use crate::session::LinuxSession;
+
+/// Default idle timeout after which the RemoteDesktop portal session is reaped so the OS
+/// "Screen Sharing / Remote Control Active" indicator disappears automatically.
+pub const DEFAULT_PORTAL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How often the background reaper checks whether the portal session idled out.
+const PORTAL_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Upper bound on `org.freedesktop.portal.Session.Close` so reaping can never wedge.
+const PORTAL_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Monotonic epoch identifying each opened portal session so stale reapers exit cleanly.
+static PORTAL_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn next_portal_epoch() -> u64 {
+    PORTAL_SESSION_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// Persistent XDG Desktop Portal `RemoteDesktop` session for native Wayland pointer & keyboard
 /// injection (works on GNOME, KDE Plasma, Hyprland, Sway, COSMIC without XWayland/uinput).
@@ -33,6 +51,8 @@ struct ActivePortalSession {
     conn: Connection,
     session_handle: OwnedObjectPath,
     streams: Vec<PortalStream>,
+    last_used: Instant,
+    session_epoch: u64,
 }
 
 impl PortalInputManager {
@@ -87,25 +107,83 @@ impl PortalInputManager {
         }
     }
 
-    pub async fn move_pointer(&self, session: &LinuxSession, point: LogicalPoint) -> Result<()> {
+    /// Best-effort XKB keysym release triggered from `InputGuard::Drop` when a Wayland
+    /// keysym-typed future is cancelled or errors between press and release.
+    pub fn spawn_best_effort_release_keysym(&self, keysym: i32) {
+        let active = self.active.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let guard = active.lock().await;
+                if let Some(sess) = guard.as_ref() {
+                    let empty: HashMap<&str, Value<'_>> = HashMap::new();
+                    let _ = sess
+                        .conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.RemoteDesktop"),
+                            "NotifyKeyboardKeysym",
+                            &(&sess.session_handle, empty, keysym, 0_u32),
+                        )
+                        .await;
+                }
+            });
+        }
+    }
+
+    /// Opens the persistent RemoteDesktop session on first use, refreshes the idle timer, and
+    /// spawns the background idle reaper for that session epoch.
+    async fn ensure_active(
+        &self,
+        session: &LinuxSession,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<ActivePortalSession>>> {
         let mut guard = self.active.lock().await;
         if guard.is_none() {
-            *guard = Some(open_remote_desktop_session(session).await?);
+            let opened = open_remote_desktop_session(session).await?;
+            spawn_idle_reaper(Arc::clone(&self.active), opened.session_epoch);
+            *guard = Some(opened);
         }
-        let active = guard.as_ref().expect("just initialized");
-        let (stream_id, local_x, local_y) = resolve_stream_coords(&active.streams, point)?;
-        let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let res = active
-            .conn
-            .call_method(
-                Some("org.freedesktop.portal.Desktop"),
-                "/org/freedesktop/portal/desktop",
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                "NotifyPointerMotionAbsolute",
-                &(&active.session_handle, empty, stream_id, local_x, local_y),
-            )
-            .await;
-        if let Err(e) = res {
+        if let Some(active) = guard.as_mut() {
+            active.last_used = Instant::now();
+        }
+        Ok(guard)
+    }
+
+    /// Closes and clears the active portal session when it has been idle for at least
+    /// `idle_for`, so the compositor's remote-control indicator disappears. Returns `true`
+    /// when a session was reaped; the local session is always invalidated even if the
+    /// best-effort `Session.Close` call itself fails.
+    pub async fn close_if_idle(&self, idle_for: Duration) -> bool {
+        let mut guard = self.active.lock().await;
+        let Some(active) = guard.as_ref() else {
+            return false;
+        };
+        if !session_is_idle(active.last_used, idle_for) {
+            return false;
+        }
+        close_portal_session(&active.conn, &active.session_handle).await;
+        *guard = None;
+        true
+    }
+
+    pub async fn move_pointer(&self, session: &LinuxSession, point: LogicalPoint) -> Result<()> {
+        let mut guard = self.ensure_active(session).await?;
+        let call_res = {
+            let active = guard.as_ref().expect("just initialized");
+            let (stream_id, local_x, local_y) = resolve_stream_coords(&active.streams, point)?;
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            active
+                .conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.RemoteDesktop"),
+                    "NotifyPointerMotionAbsolute",
+                    &(&active.session_handle, empty, stream_id, local_x, local_y),
+                )
+                .await
+        };
+        if let Err(e) = call_res {
             // Session may have been invalidated by screen lock; drop so next call reconnects cleanly.
             *guard = None;
             return Err(VisionError::Internal(format!(
@@ -121,24 +199,23 @@ impl PortalInputManager {
         evdev_button: i32,
         pressed: bool,
     ) -> Result<()> {
-        let mut guard = self.active.lock().await;
-        if guard.is_none() {
-            *guard = Some(open_remote_desktop_session(session).await?);
-        }
-        let active = guard.as_ref().expect("just initialized");
-        let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let state: u32 = u32::from(pressed);
-        let res = active
-            .conn
-            .call_method(
-                Some("org.freedesktop.portal.Desktop"),
-                "/org/freedesktop/portal/desktop",
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                "NotifyPointerButton",
-                &(&active.session_handle, empty, evdev_button, state),
-            )
-            .await;
-        if let Err(e) = res {
+        let mut guard = self.ensure_active(session).await?;
+        let call_res = {
+            let active = guard.as_ref().expect("just initialized");
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            let state: u32 = u32::from(pressed);
+            active
+                .conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.RemoteDesktop"),
+                    "NotifyPointerButton",
+                    &(&active.session_handle, empty, evdev_button, state),
+                )
+                .await
+        };
+        if let Err(e) = call_res {
             *guard = None;
             return Err(VisionError::Internal(format!(
                 "RemoteDesktop NotifyPointerButton failed: {e}"
@@ -153,23 +230,22 @@ impl PortalInputManager {
         axis: u32,
         steps: i32,
     ) -> Result<()> {
-        let mut guard = self.active.lock().await;
-        if guard.is_none() {
-            *guard = Some(open_remote_desktop_session(session).await?);
-        }
-        let active = guard.as_ref().expect("just initialized");
-        let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let res = active
-            .conn
-            .call_method(
-                Some("org.freedesktop.portal.Desktop"),
-                "/org/freedesktop/portal/desktop",
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                "NotifyPointerAxisDiscrete",
-                &(&active.session_handle, empty, axis, steps),
-            )
-            .await;
-        if let Err(e) = res {
+        let mut guard = self.ensure_active(session).await?;
+        let call_res = {
+            let active = guard.as_ref().expect("just initialized");
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            active
+                .conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.RemoteDesktop"),
+                    "NotifyPointerAxisDiscrete",
+                    &(&active.session_handle, empty, axis, steps),
+                )
+                .await
+        };
+        if let Err(e) = call_res {
             *guard = None;
             return Err(VisionError::Internal(format!(
                 "RemoteDesktop NotifyPointerAxisDiscrete failed: {e}"
@@ -184,24 +260,23 @@ impl PortalInputManager {
         evdev_keycode: i32,
         pressed: bool,
     ) -> Result<()> {
-        let mut guard = self.active.lock().await;
-        if guard.is_none() {
-            *guard = Some(open_remote_desktop_session(session).await?);
-        }
-        let active = guard.as_ref().expect("just initialized");
-        let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let state: u32 = u32::from(pressed);
-        let res = active
-            .conn
-            .call_method(
-                Some("org.freedesktop.portal.Desktop"),
-                "/org/freedesktop/portal/desktop",
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                "NotifyKeyboardKeycode",
-                &(&active.session_handle, empty, evdev_keycode, state),
-            )
-            .await;
-        if let Err(e) = res {
+        let mut guard = self.ensure_active(session).await?;
+        let call_res = {
+            let active = guard.as_ref().expect("just initialized");
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            let state: u32 = u32::from(pressed);
+            active
+                .conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.RemoteDesktop"),
+                    "NotifyKeyboardKeycode",
+                    &(&active.session_handle, empty, evdev_keycode, state),
+                )
+                .await
+        };
+        if let Err(e) = call_res {
             *guard = None;
             return Err(VisionError::Internal(format!(
                 "RemoteDesktop NotifyKeyboardKeycode failed: {e}"
@@ -209,6 +284,96 @@ impl PortalInputManager {
         }
         Ok(())
     }
+
+    /// Injects a raw XKB keysym through `NotifyKeyboardKeysym`, which lets the compositor map
+    /// the symbol through the active keymap (layout-aware, no hard-coded keycodes).
+    pub async fn keyboard_keysym(
+        &self,
+        session: &LinuxSession,
+        keysym: i32,
+        pressed: bool,
+    ) -> Result<()> {
+        let mut guard = self.ensure_active(session).await?;
+        let call_res = {
+            let active = guard.as_ref().expect("just initialized");
+            let empty: HashMap<&str, Value<'_>> = HashMap::new();
+            let state: u32 = u32::from(pressed);
+            active
+                .conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.RemoteDesktop"),
+                    "NotifyKeyboardKeysym",
+                    &(&active.session_handle, empty, keysym, state),
+                )
+                .await
+        };
+        if let Err(e) = call_res {
+            *guard = None;
+            return Err(VisionError::Internal(format!(
+                "RemoteDesktop NotifyKeyboardKeysym failed: {e}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Returns true when the portal session has been idle for at least `idle_for`.
+fn session_is_idle(last_used: Instant, idle_for: Duration) -> bool {
+    last_used.elapsed() >= idle_for
+}
+
+/// Spawns the lightweight idle reaper for one portal session epoch. It exits cleanly as soon
+/// as that session is replaced or cleared, and always uses the epoch it was created with.
+fn spawn_idle_reaper(active: Arc<Mutex<Option<ActivePortalSession>>>, epoch: u64) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(PORTAL_IDLE_CHECK_INTERVAL).await;
+            let guard = active.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return;
+            };
+            if session.session_epoch != epoch {
+                return;
+            }
+            if !session_is_idle(session.last_used, DEFAULT_PORTAL_IDLE_TIMEOUT) {
+                continue;
+            }
+            let conn = session.conn.clone();
+            let handle = session.session_handle.clone();
+            drop(guard);
+            close_portal_session(&conn, &handle).await;
+
+            let mut guard = active.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|session| session.session_epoch == epoch)
+            {
+                *guard = None;
+            }
+            return;
+        }
+    });
+}
+
+/// Best-effort `org.freedesktop.portal.Session.Close` bounded by a hard 500 ms timeout so the
+/// compositor drops its "remote control active" indicator immediately.
+async fn close_portal_session(conn: &Connection, session_handle: &OwnedObjectPath) {
+    let _ = tokio::time::timeout(
+        PORTAL_CLOSE_TIMEOUT,
+        conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            session_handle.as_str(),
+            Some("org.freedesktop.portal.Session"),
+            "Close",
+            &(),
+        ),
+    )
+    .await;
 }
 
 fn restore_token_path() -> Option<PathBuf> {
@@ -454,6 +619,8 @@ async fn open_remote_desktop_session(session: &LinuxSession) -> Result<ActivePor
         conn,
         session_handle,
         streams,
+        last_used: Instant::now(),
+        session_epoch: next_portal_epoch(),
     })
 }
 
@@ -555,5 +722,32 @@ mod tests {
         assert!((ly2 - 400.0).abs() < 1e-6);
 
         assert!(resolve_stream_coords(&[], LogicalPoint::new(10.0, 10.0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn portal_idle_reap_respects_timeout_threshold() {
+        // No session is open yet: reaping is a no-op regardless of the threshold.
+        let portal = PortalInputManager::new();
+        assert!(!portal.close_if_idle(Duration::ZERO).await);
+
+        let now = Instant::now();
+        // Fresh session (just used) is never idle, even with the default 5-minute timeout.
+        assert!(!session_is_idle(now, DEFAULT_PORTAL_IDLE_TIMEOUT));
+        // Below the threshold: not yet idle.
+        assert!(!session_is_idle(
+            now.checked_sub(Duration::from_secs(299)).unwrap(),
+            DEFAULT_PORTAL_IDLE_TIMEOUT
+        ));
+        // Past the threshold: idle and therefore reapable.
+        assert!(session_is_idle(
+            now.checked_sub(Duration::from_secs(301)).unwrap(),
+            DEFAULT_PORTAL_IDLE_TIMEOUT
+        ));
+        // Custom thresholds are honored independently of the default.
+        assert!(session_is_idle(
+            now.checked_sub(Duration::from_secs(2)).unwrap(),
+            Duration::from_secs(1)
+        ));
+        assert_eq!(DEFAULT_PORTAL_IDLE_TIMEOUT, Duration::from_secs(300));
     }
 }

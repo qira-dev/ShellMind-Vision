@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::Utc;
 use parking_lot::RwLock;
@@ -27,6 +30,10 @@ pub struct MockPlatformBackend {
     input_log: RwLock<Vec<String>>,
     allowlisted_apps: Vec<AppInfo>,
     frame_fill_byte: RwLock<u8>,
+    input_delay: RwLock<Duration>,
+    occluded_window_capture: RwLock<bool>,
+    a11y_walk_overrides: RwLock<Option<Vec<usize>>>,
+    a11y_walk_calls: AtomicUsize,
 }
 
 impl Default for MockPlatformBackend {
@@ -205,6 +212,10 @@ impl MockPlatformBackend {
             input_log: RwLock::new(Vec::new()),
             allowlisted_apps,
             frame_fill_byte: RwLock::new(240),
+            input_delay: RwLock::new(Duration::ZERO),
+            occluded_window_capture: RwLock::new(true),
+            a11y_walk_overrides: RwLock::new(None),
+            a11y_walk_calls: AtomicUsize::new(0),
         }
     }
 
@@ -226,6 +237,72 @@ impl MockPlatformBackend {
     /// Mutates the synthetic pixel fill byte so subsequent captures produce a distinct frame SHA-256.
     pub fn set_frame_fill_byte(&self, byte: u8) {
         *self.frame_fill_byte.write() = byte;
+    }
+
+    /// Adds a deterministic delay to every hardware `drag`, emitting `drag_begin`/`drag_end`
+    /// log markers so tests can assert global input serialization without real timings.
+    pub fn set_input_delay(&self, delay: Duration) {
+        *self.input_delay.write() = delay;
+    }
+
+    /// Overrides the advertised `occluded_window_capture` capability (default: `true`).
+    pub fn set_occluded_window_capture(&self, advertised: bool) {
+        *self.occluded_window_capture.write() = advertised;
+    }
+
+    /// Overrides the accessibility node count returned by successive `walk_tree` calls.
+    /// Each call consumes the next entry; the final entry repeats for any further calls.
+    pub fn set_a11y_walk_node_counts(&self, counts: Vec<usize>) {
+        *self.a11y_walk_overrides.write() = Some(counts);
+        self.a11y_walk_calls.store(0, Ordering::SeqCst);
+    }
+
+    /// Number of `walk_tree` calls observed since construction or the last override reset.
+    pub fn a11y_walk_call_count(&self) -> usize {
+        self.a11y_walk_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// Builds a synthetic window tree with exactly `node_count` nodes (root + `Button` leaves).
+fn synthetic_a11y_root(node_count: usize) -> A11yNode {
+    let mut children = Vec::with_capacity(node_count.saturating_sub(1));
+    for i in 0..node_count.saturating_sub(1) {
+        children.push(A11yNode {
+            uid: format!("synthetic-btn-{i}"),
+            role: A11yRole::Button,
+            name: format!("Action {i}"),
+            value: None,
+            description: None,
+            states: A11yState {
+                enabled: true,
+                visible: true,
+                ..Default::default()
+            },
+            bounds: Some(LogicalRect::new(
+                20.0,
+                20.0 + f64::from(i as u32) * 24.0,
+                120.0,
+                20.0,
+            )),
+            native_handle: None,
+            children: vec![],
+        });
+    }
+    A11yNode {
+        uid: "synthetic-root".into(),
+        role: A11yRole::Window,
+        name: "Synthetic Window".into(),
+        value: None,
+        description: None,
+        states: A11yState {
+            enabled: true,
+            visible: true,
+            focused: true,
+            ..Default::default()
+        },
+        bounds: Some(LogicalRect::new(0.0, 0.0, 800.0, 600.0)),
+        native_handle: None,
+        children,
     }
 }
 
@@ -401,6 +478,23 @@ impl AccessibilityProvider for MockPlatformBackend {
         _window_id: Option<&str>,
         _options: &A11yWalkOptions,
     ) -> Result<A11yWalkResult> {
+        let call_index = self.a11y_walk_calls.fetch_add(1, Ordering::SeqCst);
+        let override_count = self.a11y_walk_overrides.read().as_ref().map(|counts| {
+            counts
+                .get(call_index)
+                .copied()
+                .or_else(|| counts.last().copied())
+                .unwrap_or(1)
+        });
+        if let Some(count) = override_count {
+            let root = synthetic_a11y_root(count.max(1));
+            return Ok(A11yWalkResult {
+                node_count: count_nodes(&root),
+                root,
+                truncated: false,
+                timed_out: false,
+            });
+        }
         let root = self.a11y_root.read().clone();
         let node_count = count_nodes(&root);
         Ok(A11yWalkResult {
@@ -463,7 +557,15 @@ impl InputInjector for MockPlatformBackend {
         from.validate()?;
         to.validate()?;
         self.input_log.write().push(format!(
-            "drag({:.1},{:.1}->{:.1},{:.1},{button:?},{duration_ms}ms)",
+            "drag_begin({:.1},{:.1}->{:.1},{:.1},{button:?},{duration_ms}ms)",
+            from.x, from.y, to.x, to.y
+        ));
+        let delay = *self.input_delay.read();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.input_log.write().push(format!(
+            "drag_end({:.1},{:.1}->{:.1},{:.1},{button:?},{duration_ms}ms)",
             from.x, from.y, to.x, to.y
         ));
         Ok(())
@@ -593,7 +695,7 @@ impl PlatformBackend for MockPlatformBackend {
             os: "mock".into(),
             display_server: "mock".into(),
             zero_copy_capture: true,
-            occluded_window_capture: true,
+            occluded_window_capture: *self.occluded_window_capture.read(),
             background_a11y_invoke: true,
             native_ocr: true,
             native_ocr_languages: vec!["eng".into()],

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -167,6 +168,46 @@ impl LinuxSession {
     }
 }
 
+/// Returns true when an error indicates the cached desktop-session endpoints went stale and a
+/// single [`LinuxSession::discover`] refresh + retry can recover: a compositor restart, a D-Bus
+/// connection drop, a vanished Wayland/Hyprland/Sway Unix socket, or a closed X11 connection.
+pub fn is_recoverable_session_error(err: &VisionError) -> bool {
+    if let VisionError::Io(io) = err {
+        return matches!(
+            io.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::WouldBlock
+        );
+    }
+    let message = match err {
+        VisionError::Internal(m)
+        | VisionError::UnsupportedCapability(m)
+        | VisionError::Timeout(m) => m,
+        _ => return false,
+    }
+    .to_ascii_lowercase();
+    [
+        "dbus",
+        "d-bus",
+        "broken pipe",
+        "connection closed",
+        "connection reset",
+        "stream closed",
+        "x11 connect",
+        "x connection",
+        "wayland socket",
+        "hyprland socket",
+        "sway socket",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+}
+
 fn find_wayland_socket(runtime_dir: &Path) -> Option<String> {
     let entries = fs::read_dir(runtime_dir).ok()?;
     let mut candidates: Vec<String> = entries
@@ -259,5 +300,103 @@ fn detect_compositor(
         Compositor::Gnome
     } else {
         Compositor::Headless
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use shellmind_core::{Result, VisionError};
+
+    use super::*;
+    use crate::LinuxPlatformBackend;
+
+    #[test]
+    fn stale_endpoint_errors_are_classified_recoverable() {
+        assert!(is_recoverable_session_error(&VisionError::Internal(
+            "failed connecting to session D-Bus: connection closed".into()
+        )));
+        assert!(is_recoverable_session_error(&VisionError::Internal(
+            "X11 connect(:0) failed: connection refused".into()
+        )));
+        assert!(is_recoverable_session_error(&VisionError::Io(
+            std::io::Error::from(ErrorKind::NotFound)
+        )));
+        assert!(is_recoverable_session_error(&VisionError::Io(
+            std::io::Error::from(ErrorKind::BrokenPipe)
+        )));
+        assert!(!is_recoverable_session_error(&VisionError::PolicyDenied(
+            "blocked app".into()
+        )));
+        assert!(!is_recoverable_session_error(&VisionError::WindowNotFound(
+            "win-1".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn session_rediscovery_updates_cached_session_on_ipc_failure() {
+        let backend = LinuxPlatformBackend::new();
+
+        // Poison the cached session so the refresh is observable regardless of host topology.
+        let mut poisoned = LinuxSession::discover();
+        poisoned.x11_display = Some(":65000".into());
+        poisoned.wayland_display = None;
+        poisoned.dbus_address = None;
+        backend.replace_cached_session(poisoned);
+
+        let attempts = AtomicUsize::new(0);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let res: Result<u32> = backend
+            .retry_on_session_error(|session: &LinuxSession| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().push(session.x11_display.clone());
+                async move {
+                    if attempt == 0 {
+                        Err(VisionError::Internal(
+                            "D-Bus connection closed (broken pipe)".into(),
+                        ))
+                    } else {
+                        Ok(7_u32)
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(res.unwrap(), 7);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let observed = seen.lock().unwrap().clone();
+        assert_eq!(observed[0].as_deref(), Some(":65000"));
+        assert_ne!(
+            observed[1].as_deref(),
+            Some(":65000"),
+            "retry must run against the freshly rediscovered session"
+        );
+        assert_ne!(
+            backend.current_session().x11_display.as_deref(),
+            Some(":65000")
+        );
+
+        // Non-recoverable errors never retry.
+        let attempts2 = AtomicUsize::new(0);
+        let res2: Result<u32> = backend
+            .retry_on_session_error(|_session: &LinuxSession| {
+                attempts2.fetch_add(1, Ordering::SeqCst);
+                async move { Err(VisionError::PolicyDenied("blocked".into())) }
+            })
+            .await;
+        assert!(res2.is_err());
+        assert_eq!(attempts2.load(Ordering::SeqCst), 1);
+
+        // Persistent recoverable failures retry exactly once (bounded, never infinite).
+        let attempts3 = AtomicUsize::new(0);
+        let res3: Result<u32> = backend
+            .retry_on_session_error(|_session: &LinuxSession| {
+                attempts3.fetch_add(1, Ordering::SeqCst);
+                async move { Err(VisionError::Internal("D-Bus disconnected".into())) }
+            })
+            .await;
+        assert!(res3.is_err());
+        assert_eq!(attempts3.load(Ordering::SeqCst), 2);
     }
 }

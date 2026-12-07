@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-use crate::preprocess::{encode_rgba, frame_to_rgba, preprocess_for_ocr};
+use crate::preprocess::{encode_rgba, frame_to_rgba, preprocess_for_tesseract};
 
 /// Hard wall-clock timeout per Tesseract subprocess invocation so corrupt/oversized frames
 /// can never wedge the bounded OCR semaphore.
@@ -72,8 +72,8 @@ impl TesseractFallback {
             .map_err(|_| VisionError::OcrEngineFailed("OCR worker pool closed".into()))?;
 
         let rgba = frame_to_rgba(frame)?;
-        let gray = preprocess_for_ocr(&rgba);
-        let gray_rgba = image::DynamicImage::ImageLuma8(gray).to_rgba8();
+        let prep = preprocess_for_tesseract(&rgba);
+        let gray_rgba = image::DynamicImage::ImageLuma8(prep.gray).to_rgba8();
         let png_bytes = encode_rgba(&gray_rgba, ImageFormat::Png)?;
 
         let lang_arg = languages.join("+");
@@ -131,7 +131,11 @@ impl TesseractFallback {
         }
 
         let tsv = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_tesseract_tsv(&tsv, frame))
+        Ok(parse_tesseract_tsv_with_scale(
+            &tsv,
+            frame,
+            prep.scale_factor,
+        ))
     }
 }
 
@@ -146,7 +150,24 @@ fn has_all_traineddata(dir: &Path, languages: &[String]) -> bool {
 }
 
 /// Parses Tesseract TSV output into grouped line `OcrBlock`s with word-level boxes and `text_raw`.
+/// Coordinates are assumed to refer to a `1.0x` (non-upscaled) image.
 pub fn parse_tesseract_tsv(tsv: &str, frame: &CapturedFrame) -> Vec<OcrBlock> {
+    parse_tesseract_tsv_with_scale(tsv, frame, 1.0)
+}
+
+/// Parses Tesseract TSV output whose pixel coordinates refer to an image upscaled by
+/// `scale_factor` (e.g. `2.0` for small crops), dividing `left`/`top`/`width`/`height` back
+/// into the original frame's pixel space before building physical and logical boxes.
+pub fn parse_tesseract_tsv_with_scale(
+    tsv: &str,
+    frame: &CapturedFrame,
+    scale_factor: f64,
+) -> Vec<OcrBlock> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
     // Group by (block_num, par_num, line_num)
     let mut lines: BTreeMap<(i32, i32, i32), Vec<OcrWord>> = BTreeMap::new();
 
@@ -180,7 +201,14 @@ pub fn parse_tesseract_tsv(tsv: &str, frame: &CapturedFrame) -> Vec<OcrBlock> {
             continue;
         }
 
-        let image_bbox = PhysicalRect::new(left, top, width, height);
+        // Tesseract saw the (possibly 2x-upscaled) preprocessed image; map exact boxes back
+        // onto the original captured frame before coordinate conversion.
+        let image_bbox = PhysicalRect::new(
+            (f64::from(left) / scale).round() as i32,
+            (f64::from(top) / scale).round() as i32,
+            (f64::from(width) / scale).round() as u32,
+            (f64::from(height) / scale).round() as u32,
+        );
         let logical_bbox = frame.transform.physical_to_logical_rect(image_bbox);
         let word = OcrWord {
             text: trimmed.to_string(),

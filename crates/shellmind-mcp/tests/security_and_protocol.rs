@@ -603,3 +603,163 @@ async fn hover_batch_abort_preservation_and_pixel_screen_changes_work() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn concurrent_hardware_input_is_serialized_while_reads_stay_parallel() {
+    use std::time::{Duration, Instant};
+
+    let base = std::env::temp_dir().join(format!("smv-input-lock-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+
+    let backend = Arc::new(MockPlatformBackend::new());
+    backend.set_input_delay(Duration::from_millis(200));
+    let runtime = Arc::new(McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    ));
+
+    let rt_drag1 = runtime.clone();
+    let drag1 = tokio::spawn(async move {
+        rt_drag1
+            .call_tool(
+                "drag",
+                json!({
+                    "from_x": 120.0, "from_y": 140.0,
+                    "to_x": 220.0, "to_y": 140.0,
+                    "duration_ms": 200
+                }),
+            )
+            .await
+    });
+    let rt_drag2 = runtime.clone();
+    let drag2 = tokio::spawn(async move {
+        rt_drag2
+            .call_tool(
+                "drag",
+                json!({
+                    "from_x": 320.0, "from_y": 240.0,
+                    "to_x": 420.0, "to_y": 240.0,
+                    "duration_ms": 200
+                }),
+            )
+            .await
+    });
+
+    // Let both drags contend for the input lock (the first one is mid-gesture).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let read_start = Instant::now();
+    let windows = runtime.call_tool("list_windows", json!({})).await.unwrap();
+    let read_elapsed = read_start.elapsed();
+    assert_eq!(windows["ok"], true);
+    assert!(
+        read_elapsed < Duration::from_millis(100),
+        "read-only list_windows must not block on the input mutex (took {read_elapsed:?})"
+    );
+
+    drag1.await.unwrap().unwrap();
+    drag2.await.unwrap().unwrap();
+
+    let markers: Vec<String> = backend
+        .input_log()
+        .into_iter()
+        .filter(|line| line.starts_with("drag_begin(") || line.starts_with("drag_end("))
+        .collect();
+    assert_eq!(
+        markers.len(),
+        4,
+        "both gestures must record begin/end: {markers:?}"
+    );
+    assert!(markers[0].starts_with("drag_begin("), "{markers:?}");
+    assert!(
+        markers[1].starts_with("drag_end("),
+        "first gesture must complete before the second begins: {markers:?}"
+    );
+    assert!(markers[2].starts_with("drag_begin("), "{markers:?}");
+    assert!(markers[3].starts_with("drag_end("), "{markers:?}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn occluded_window_fails_closed_without_auto_focus_and_raises_with_auto_focus() {
+    use shellmind_core::{ErrorCode, IdSpace, LogicalRect, WindowInfo};
+    use shellmind_platform::WindowManager;
+
+    let base = std::env::temp_dir().join(format!("smv-occluded-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+
+    let backend = Arc::new(MockPlatformBackend::new());
+    backend.set_occluded_window_capture(false);
+    backend.add_window(WindowInfo {
+        window_id: "win-minimized".into(),
+        id_space: IdSpace::Mock,
+        pid: 5150,
+        app_id: "org.shellmind.minimized".into(),
+        title: "Minimized Document".into(),
+        focused: false,
+        minimized: true,
+        monitor_id: Some("mon-primary".into()),
+        bounds: LogicalRect::new(300.0, 200.0, 640.0, 480.0),
+    });
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // 1. Pixel capture of a minimized window fails closed with WINDOW_OCCLUDED.
+    let err = runtime
+        .call_tool("screenshot", json!({ "window_id": "win-minimized" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::WindowOccluded);
+    assert!(err.recoverable());
+    assert!(
+        err.hint()
+            .is_some_and(|hint| hint.contains("auto_focus: true")),
+        "hint must point at auto_focus"
+    );
+
+    // 2. observe_ui that needs a pixel frame is guarded the same way; A11y-only observation
+    //    of a minimized window stays allowed (no pixels are captured).
+    let err = runtime
+        .call_tool(
+            "observe_ui",
+            json!({ "window_id": "win-minimized", "include_ocr": true }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::WindowOccluded);
+    assert!(
+        runtime
+            .call_tool("observe_ui", json!({ "window_id": "win-minimized" }))
+            .await
+            .is_ok()
+    );
+
+    // 3. auto_focus raises/unminimizes the window first, then capture succeeds.
+    let shot = runtime
+        .call_tool(
+            "screenshot",
+            json!({ "window_id": "win-minimized", "auto_focus": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shot["ok"], true);
+    let win = backend
+        .list_windows()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.window_id == "win-minimized")
+        .unwrap();
+    assert!(!win.minimized, "auto_focus must unminimize the target");
+    assert!(win.focused, "auto_focus must focus the target");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

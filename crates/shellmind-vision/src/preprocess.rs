@@ -2,6 +2,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use image::Limits;
+use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, ImageFormat as ImgFmt, ImageReader, Luma, RgbaImage};
 use shellmind_core::policy::{MAX_IMAGE_BYTES, read_regular_file_bounded};
 use shellmind_core::{CapturedFrame, ImageFormat, Result, VisionError};
@@ -11,6 +12,28 @@ pub const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
 
 /// Maximum decoded image pixel allocation budget (256 MiB).
 pub const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Median-luminance threshold below which a crop is treated as dark mode and polarity-inverted
+/// (Tesseract's LSTM recognizer expects dark text on a light background).
+pub const DARK_MODE_MEDIAN_LUMA_THRESHOLD: u8 = 110;
+
+/// Crops whose longest edge is below this many pixels are 2x-upscaled before Tesseract runs.
+pub const SMALL_CROP_MAX_DIM: u32 = 600;
+
+/// Upscaling factor applied to small UI crops / low-resolution screenshots.
+pub const SMALL_CROP_UPSCALE_FACTOR: f64 = 2.0;
+
+/// Deterministic Tesseract preprocessing result, including the geometric rescaling needed to
+/// map Tesseract's coordinate space back onto the original captured frame.
+#[derive(Debug, Clone)]
+pub struct OcrPreprocessResult {
+    /// Sharpened grayscale image actually fed to Tesseract.
+    pub gray: GrayImage,
+    /// Factor by which the grayscale image was upscaled relative to the source frame.
+    pub scale_factor: f64,
+    /// True when dark-mode polarity inversion was applied.
+    pub inverted: bool,
+}
 
 /// Loads an image file (PNG, JPEG, WebP, BMP, TIFF) via single-open `fstat` & 64 MiB bounded read.
 pub fn load_image_file(path: &Path) -> Result<(RgbaImage, Vec<u8>)> {
@@ -130,6 +153,74 @@ pub fn preprocess_for_ocr(img: &RgbaImage) -> GrayImage {
     unsharp_mask_3x3(&channel, 0.75)
 }
 
+/// Computes a stride-sampled median luminance of a grayscale image (O(pixels / stride²), no sort).
+fn sampled_median_luma(gray: &GrayImage, stride: u32) -> u8 {
+    let stride = stride.max(1);
+    let (w, h) = gray.dimensions();
+    let mut histogram = [0_u32; 256];
+    let mut samples = 0_u32;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            histogram[usize::from(gray.get_pixel(x, y)[0])] += 1;
+            samples += 1;
+            x += stride;
+        }
+        y += stride;
+    }
+    if samples == 0 {
+        return u8::MAX;
+    }
+    let midpoint = samples / 2;
+    let mut cumulative = 0_u32;
+    for (luma, count) in histogram.iter().enumerate() {
+        cumulative += count;
+        if cumulative > midpoint {
+            return luma as u8;
+        }
+    }
+    u8::MAX
+}
+
+/// Adaptive Tesseract preprocessing:
+/// 1. Rec.709 + saturation-preserving grayscale channel.
+/// 2. Dark-mode polarity inversion when the sampled median luminance is below
+///    [`DARK_MODE_MEDIAN_LUMA_THRESHOLD`] (Tesseract LSTM expects dark-on-light text).
+/// 3. `2x` CatmullRom upscaling for small UI crops / low-resolution screenshots
+///    (longest edge below [`SMALL_CROP_MAX_DIM`]).
+/// 4. 3x3 unsharp mask for crisp small/code fonts.
+pub fn preprocess_for_tesseract(img: &RgbaImage) -> OcrPreprocessResult {
+    let mut gray = rec709_saturation_channel(img);
+    let inverted = sampled_median_luma(&gray, 4) < DARK_MODE_MEDIAN_LUMA_THRESHOLD;
+    if inverted {
+        for pixel in gray.pixels_mut() {
+            pixel[0] = 255 - pixel[0];
+        }
+    }
+
+    let (w, h) = gray.dimensions();
+    let (gray, scale_factor) = if w.max(h) < SMALL_CROP_MAX_DIM && w > 0 && h > 0 {
+        (
+            image::imageops::resize(
+                &gray,
+                w.saturating_mul(2),
+                h.saturating_mul(2),
+                FilterType::CatmullRom,
+            ),
+            SMALL_CROP_UPSCALE_FACTOR,
+        )
+    } else {
+        (gray, 1.0)
+    };
+
+    OcrPreprocessResult {
+        gray: unsharp_mask_3x3(&gray, 0.75),
+        scale_factor,
+        inverted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +241,60 @@ mod tests {
         }
         let prep = preprocess_for_ocr(&img);
         assert_eq!(prep.dimensions(), (32, 24));
+    }
+
+    #[test]
+    fn dark_mode_preprocess_inverts_and_upscales_small_crops_with_exact_box_rescaling() {
+        use chrono::Utc;
+        use shellmind_core::{CaptureTransform, CapturedFrame, LogicalRect, PhysicalRect};
+
+        use crate::ocr::tesseract::parse_tesseract_tsv_with_scale;
+
+        // 320x200 dark-mode UI crop with a light "text" band (smaller than 600px => 2x upscale).
+        let mut img = RgbaImage::from_pixel(320, 200, Rgba([18, 18, 22, 255]));
+        for y in 80..100 {
+            for x in 40..140 {
+                img.put_pixel(x, y, Rgba([235, 235, 235, 255]));
+            }
+        }
+
+        let prep = preprocess_for_tesseract(&img);
+        assert!(prep.inverted, "dark-mode crop must be polarity-inverted");
+        assert_eq!(prep.scale_factor, 2.0);
+        assert_eq!(prep.gray.dimensions(), (640, 400));
+        // Background (18 luma) inverts to near-white; the light band (upscaled 80..280 x
+        // 160..200) inverts to dark glyphs.
+        assert!(prep.gray.get_pixel(10, 10)[0] > 200);
+        assert!(prep.gray.get_pixel(120, 180)[0] < 80);
+
+        // Tesseract boxes are in the 2x preprocessed image and must map back exactly (÷2).
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t40\t20\t100\t30\t97.0\tHello\n";
+        let frame = CapturedFrame {
+            width: 320,
+            height: 200,
+            rgba: img.into_raw(),
+            transform: CaptureTransform::identity(320, 200),
+            captured_at: Utc::now(),
+            sha256: "dark-mode-test".into(),
+        };
+        let blocks = parse_tesseract_tsv_with_scale(tsv, &frame, prep.scale_factor);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].image_bbox, PhysicalRect::new(20, 10, 50, 15));
+        assert_eq!(
+            blocks[0].logical_bbox,
+            LogicalRect::new(20.0, 10.0, 50.0, 15.0)
+        );
+        assert_eq!(
+            blocks[0].words[0].image_bbox,
+            PhysicalRect::new(20, 10, 50, 15)
+        );
+
+        // Light-mode large crops are neither inverted nor upscaled.
+        let light = RgbaImage::from_pixel(800, 600, Rgba([245, 245, 245, 255]));
+        let light_prep = preprocess_for_tesseract(&light);
+        assert!(!light_prep.inverted);
+        assert_eq!(light_prep.scale_factor, 1.0);
+        assert_eq!(light_prep.gray.dimensions(), (800, 600));
     }
 }

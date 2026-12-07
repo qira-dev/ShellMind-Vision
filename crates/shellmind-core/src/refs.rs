@@ -295,6 +295,7 @@ mod tests {
             frame_sha256: None,
             truncated: false,
             timed_out: false,
+            a11y_warming: false,
         }
     }
 

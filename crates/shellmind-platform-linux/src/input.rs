@@ -68,6 +68,29 @@ impl InputReleaseCallback for PortalReleaseCallback {
     }
 }
 
+/// RAII release callback for the Wayland keysym typing path (`NotifyKeyboardKeysym`), where
+/// `HeldKey` stores the XKB keysym instead of an evdev keycode.
+struct PortalKeysymReleaseCallback {
+    portal: PortalInputManager,
+}
+
+impl InputReleaseCallback for PortalKeysymReleaseCallback {
+    fn release_mouse(&self, button: HeldMouseButton) {
+        let evdev = match button {
+            HeldMouseButton::Left => 0x110,
+            HeldMouseButton::Right => 0x111,
+            HeldMouseButton::Middle => 0x112,
+        };
+        self.portal.spawn_best_effort_release_button(evdev);
+    }
+
+    fn release_key(&self, key: &HeldKey) {
+        if let Ok(keysym) = key.0.parse::<i32>() {
+            self.portal.spawn_best_effort_release_keysym(keysym);
+        }
+    }
+}
+
 /// Pure-Rust Linux hardware input injection:
 /// 1. On Wayland: persistent `org.freedesktop.portal.RemoteDesktop` D-Bus session (never silently
 ///    swallows permission/lock errors by falling back to XWayland XTest).
@@ -432,6 +455,106 @@ fn is_terminal_app_id(app_id: &str) -> bool {
     .any(|t| lc.contains(t))
 }
 
+/// How one character of `type_text` is delivered on Wayland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandTextRoute {
+    /// Send an XKB keysym via `NotifyKeyboardKeysym` (ASCII printable, `\n`, `\t`).
+    Keysym(i32),
+    /// Batch the whole string through the clipboard + paste path (non-ASCII Unicode).
+    ClipboardPaste,
+}
+
+/// Maps a character to its XKB keysym: `Return`/`Tab` for control whitespace, the Latin-1 code
+/// point for ASCII printable characters, and the `0x0100_0000 | code point` Unicode keysym
+/// encoding for everything else.
+pub fn xkb_keysym_for_char(ch: char) -> i32 {
+    match ch {
+        '\n' => 0xFF0D, // XKB_KEY_Return
+        '\t' => 0xFF09, // XKB_KEY_Tab
+        ' '..='~' => ch as i32,
+        _ => 0x0100_0000 | (ch as u32 as i32),
+    }
+}
+
+/// Routes one character for Wayland injection: pure ASCII printable characters plus newline/tab
+/// use layout-aware keysyms; any non-ASCII Unicode code point uses the clipboard paste path.
+pub fn classify_wayland_text_char(ch: char) -> WaylandTextRoute {
+    match ch {
+        '\n' | '\t' | ' '..='~' => WaylandTextRoute::Keysym(xkb_keysym_for_char(ch)),
+        _ => WaylandTextRoute::ClipboardPaste,
+    }
+}
+
+/// Returns true when every character can be typed losslessly through keysyms, so the clipboard
+/// must never be touched (fastest, zero side effects).
+pub fn is_ascii_keysym_text(text: &str) -> bool {
+    text.chars()
+        .all(|ch| matches!(classify_wayland_text_char(ch), WaylandTextRoute::Keysym(_)))
+}
+
+/// Wayland lossless text injection:
+/// - ASCII printable characters and `\n`/`\t` are typed with layout-aware keysyms (exactly like
+///   a physical keyboard, zero clipboard access).
+/// - Any non-ASCII Unicode (Bengali, Hindi, Arabic, CJK, Emoji, combining marks) is written to
+///   the clipboard, pasted with `Ctrl+V` inside the RAII `InputGuard`, and the prior clipboard
+///   text is restored after 60 ms.
+async fn wayland_type_text(
+    session: &LinuxSession,
+    portal: &PortalInputManager,
+    text: &str,
+) -> Result<()> {
+    if is_ascii_keysym_text(text) {
+        // Track every pressed keysym so a mid-string error or future cancellation always
+        // releases the held key instead of leaving the target keyboard wedged.
+        let guard = InputGuard::new(Arc::new(PortalKeysymReleaseCallback {
+            portal: portal.clone(),
+        }));
+        for ch in text.chars() {
+            let keysym = xkb_keysym_for_char(ch);
+            let held = keysym.to_string();
+            portal.keyboard_keysym(session, keysym, true).await?;
+            guard.track_key_down(held.clone());
+            portal.keyboard_keysym(session, keysym, false).await?;
+            guard.track_key_up(&held);
+        }
+        return Ok(());
+    }
+
+    let prev = tokio::task::spawn_blocking(|| crate::clipboard::read_text_opt(1024 * 1024))
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .flatten();
+
+    let owned = text.to_string();
+    tokio::task::spawn_blocking(move || crate::clipboard::write_text(&owned))
+        .await
+        .map_err(|e| VisionError::Internal(format!("clipboard write join failed: {e}")))??;
+
+    // Terminal emulators bind paste to Ctrl+Shift+V rather than Ctrl+V.
+    let use_shift = crate::wm::focused_window(session)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|w| is_terminal_app_id(&w.app_id));
+    let chord = KeyChord {
+        modifiers: if use_shift {
+            vec![Modifier::Ctrl, Modifier::Shift]
+        } else {
+            vec![Modifier::Ctrl]
+        },
+        key: "v".into(),
+    };
+    let res = press_key(session, portal, &chord).await;
+
+    // Give Wayland/Electron/GTK apps time to consume the selection before restoring.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    if let Some(old) = prev {
+        let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&old)).await;
+    }
+    res
+}
+
 pub async fn type_text(
     session: &LinuxSession,
     portal: &PortalInputManager,
@@ -441,7 +564,11 @@ pub async fn type_text(
     if text.is_empty() {
         return Ok(());
     }
-    // Safe clipboard-paste path preserves 100% lossless Unicode (Bengali/CJK/Emoji) via a
+    if session.wayland_display.is_some() {
+        return wayland_type_text(session, portal, text).await;
+    }
+
+    // X11: safe clipboard-paste path preserves 100% lossless Unicode (Bengali/CJK/Emoji) via a
     // process-lifetime clipboard handle, avoids clobbering non-text clipboard contents, and
     // waits for async target paste completion before restoring prior plain-text clipboard data.
     let prev = tokio::task::spawn_blocking(|| crate::clipboard::read_text_opt(256 * 1024))
@@ -706,4 +833,68 @@ fn key_name_to_evdev_x11_keycode(key: &str) -> Option<u8> {
         _ => return None,
     };
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_type_text_routing_splits_ascii_vs_unicode_clusters() {
+        // Pure ASCII (printable + newline/tab) must never touch the clipboard.
+        assert!(is_ascii_keysym_text("Hello, World! 123"));
+        assert!(is_ascii_keysym_text("line one\nline two\tend"));
+        assert!(is_ascii_keysym_text(""));
+        // Any non-ASCII code point routes the whole string through clipboard paste.
+        assert!(!is_ascii_keysym_text("বাংলা"));
+        assert!(!is_ascii_keysym_text("Hello বাংলা"));
+        assert!(!is_ascii_keysym_text("হিন্দি"));
+        assert!(!is_ascii_keysym_text("العربية"));
+        assert!(!is_ascii_keysym_text("日本語"));
+        assert!(!is_ascii_keysym_text("🎉"));
+        // Combining marks (NFC/NFD) are still non-ASCII and must use paste.
+        assert!(!is_ascii_keysym_text("e\u{0301}"));
+
+        // ASCII printable characters map 1:1 to Latin-1 keysyms.
+        assert_eq!(
+            classify_wayland_text_char('A'),
+            WaylandTextRoute::Keysym(0x41)
+        );
+        assert_eq!(
+            classify_wayland_text_char(' '),
+            WaylandTextRoute::Keysym(0x20)
+        );
+        assert_eq!(
+            classify_wayland_text_char('~'),
+            WaylandTextRoute::Keysym(0x7E)
+        );
+        // Newline and tab use XKB control keysyms.
+        assert_eq!(
+            classify_wayland_text_char('\n'),
+            WaylandTextRoute::Keysym(0xFF0D)
+        );
+        assert_eq!(
+            classify_wayland_text_char('\t'),
+            WaylandTextRoute::Keysym(0xFF09)
+        );
+        // Non-ASCII characters are classified for the paste path.
+        assert_eq!(
+            classify_wayland_text_char('ব'),
+            WaylandTextRoute::ClipboardPaste
+        );
+        assert_eq!(
+            classify_wayland_text_char('🎉'),
+            WaylandTextRoute::ClipboardPaste
+        );
+
+        // Unicode keysyms follow the XKB `0x0100_0000 | code point` encoding.
+        assert_eq!(xkb_keysym_for_char('v'), 0x76);
+        assert_eq!(xkb_keysym_for_char('0'), 0x30);
+        assert_eq!(xkb_keysym_for_char('ব'), 0x0100_0000 | 0x09AC);
+        assert_eq!(xkb_keysym_for_char('জ'), 0x0100_0000 | 0x099C);
+        assert_eq!(xkb_keysym_for_char('語'), 0x0100_0000 | 0x8A9E);
+        assert_eq!(xkb_keysym_for_char('🎉'), 0x0100_0000 | 0x1F389);
+        assert_eq!(xkb_keysym_for_char('\n'), 0xFF0D);
+        assert_eq!(xkb_keysym_for_char('\t'), 0xFF09);
+    }
 }

@@ -25,6 +25,10 @@ fn schema_value<T: JsonSchema>() -> Value {
 pub struct ObserveUiArgs {
     /// Optional target window_id (defaults to focused window / desktop).
     pub window_id: Option<String>,
+    /// Raise/focus the target window before pixel capture when it is minimized or occluded on a
+    /// compositor without occluded-window capture (default: fail closed with `WINDOW_OCCLUDED`).
+    #[serde(default)]
+    pub auto_focus: bool,
     /// Include OCR fusion over captured RAM frame.
     #[serde(default)]
     pub include_ocr: bool,
@@ -160,6 +164,10 @@ pub struct ScreenshotAndOcrArgs {
     pub window_id: Option<String>,
     pub monitor_id: Option<String>,
     pub region: Option<LogicalRect>,
+    /// Raise/focus the target window before capture when it is minimized or occluded on a
+    /// compositor without occluded-window capture (default: fail closed with `WINDOW_OCCLUDED`).
+    #[serde(default)]
+    pub auto_focus: bool,
     #[serde(default)]
     pub languages: Vec<String>,
     #[serde(default)]
@@ -199,6 +207,10 @@ pub struct ScreenshotArgs {
     pub window_id: Option<String>,
     pub monitor_id: Option<String>,
     pub region: Option<LogicalRect>,
+    /// Raise/focus the target window before capture when it is minimized or occluded on a
+    /// compositor without occluded-window capture (default: fail closed with `WINDOW_OCCLUDED`).
+    #[serde(default)]
+    pub auto_focus: bool,
     #[serde(default)]
     pub format: ImageFormat,
 }
