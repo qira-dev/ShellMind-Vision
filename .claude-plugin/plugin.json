@@ -1,6 +1,6 @@
 {
   "name": "shellmind-vision",
-  "version": "2.0.1",
+  "version": "3.0.1",
   "description": "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine in pure Rust (Linux, Windows, macOS).",
   "author": {
     "name": "Qira-Dev",

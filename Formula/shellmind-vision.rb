@@ -7,7 +7,7 @@
 class ShellmindVision < Formula
   desc "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine"
   homepage "https://github.com/qira-dev/ShellMind-Vision"
-  version "2.0.1"
+  version "3.0.1"
   license "Apache-2.0"
 
   on_macos do

@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
-## [Unreleased] — World-Class `v2.1.0` / `v2.2.0` Execution (Phases 1–6 Complete)
+## [3.0.1] - 2026-12-08
 
 ### Added
 - **Desktop Chaos Resilience & Concurrency Safety (Phase 1):** Global async `input_mutex` serializing mutating hardware input while keeping reads 100% concurrent; Electron/Chromium cold-start A11y adaptive retry + `a11y_warming` metadata; Linux `RwLock<LinuxSession>` hot-rediscovery on compositor/IPC disconnect; Wayland lossless Unicode `type_text` (`NotifyKeyboardKeysym` + atomic clipboard save/paste/restore); 5-minute idle Wayland `RemoteDesktop` Portal session auto-reap; `WINDOW_OCCLUDED` + opt-in `auto_focus`; and adaptive dark-mode polarity inversion + `2x` small-crop upscaling for Tesseract OCR.

@@ -221,9 +221,9 @@ Automated on every commit and release by [`scripts/run_benchmarks.sh`](scripts/r
 
 | Target / Benchmark | SLO Guardrail | Verified Result |
 | :--- | :---: | :---: |
-| **Linux `x86_64` / `aarch64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.83 MiB`** / **`3.60 MiB`** `.tar.gz` (`9.18 MiB` unpacked) |
-| **macOS `aarch64` / `x86_64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.32 MiB`** / **`3.41 MiB`** `.tar.gz` |
-| **Windows `x86_64` / `aarch64` Archive** (`v2.0.1`) | Binary `<= 20 MiB` | **`3.27 MiB`** / **`3.14 MiB`** `.zip` |
+| **Linux `x86_64` / `aarch64` Archive** (`v3.0.1`) | Binary `<= 20 MiB` | **`3.83 MiB`** / **`3.60 MiB`** `.tar.gz` (`9.18 MiB` unpacked) |
+| **macOS `aarch64` / `x86_64` Archive** (`v3.0.1`) | Binary `<= 20 MiB` | **`3.32 MiB`** / **`3.41 MiB`** `.tar.gz` |
+| **Windows `x86_64` / `aarch64` Archive** (`v3.0.1`) | Binary `<= 20 MiB` | **`3.27 MiB`** / **`3.14 MiB`** `.zip` |
 | **1,000-Element SVG Structural Parse** (`bench`) | `< 15.0 ms` (50 ms CI) | **`2.48 ms`** (`roxmltree` + `kurbo` exact Bezier extrema) |
 | **1280×720 UI Contour Detection** (`bench`) | `< 50.0 ms` (250 ms CI) | **`14.36 ms`** (12 UI boxes detected) |
 | **1280×720 Set-of-Mark `[eN]` RAM PNG** (`bench`) | `< 50.0 ms` (500 ms CI) | **`16.44 ms`** (`21.7 KB` in-RAM PNG) |
@@ -316,7 +316,7 @@ cargo build --release --locked -p shellmind-cli
 - **Global `SafetyPolicy` & Redaction:** Password subtrees and overlapping OCR blocks unconditionally serialize as `••••••••`; password managers are blocked across every observation, capture, input, A11y, and window-control tool; `launch_app` uses OS-indexed allowlists only; malformed `policy.toml` fails closed.
 - **Pinned 124-Model SHA-256 & SLSA Provenance:** Every `tessdata_fast` 4.1.0 model is verified against a compile-time pinned SHA-256 digest; verify any release archive with:
   ```bash
-  gh attestation verify shellmind-vision-v2.0.1-x86_64-unknown-linux-gnu.tar.gz --repo qira-dev/ShellMind-Vision
+  gh attestation verify shellmind-vision-v3.0.1-x86_64-unknown-linux-gnu.tar.gz --repo qira-dev/ShellMind-Vision
   ```
 
 See [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.md).

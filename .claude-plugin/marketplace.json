@@ -12,7 +12,7 @@
       "name": "shellmind-vision",
       "source": "./",
       "description": "Pure-Rust deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
-      "version": "2.0.1",
+      "version": "3.0.1",
       "icon": "./.claude-plugin/icon.png",
       "author": {
         "name": "Qira-Dev",

@@ -6,7 +6,7 @@ ShellMind Vision enforces deterministic performance and footprint SLOs automatic
 
 ## Verified Service-Level Objectives (SLOs)
 
-| Metric | Target SLO | Measured (`v2.0.1`, Linux `x86_64`) |
+| Metric | Target SLO | Measured (`v3.0.1`, Linux `x86_64`) |
 | :--- | :---: | :---: |
 | **Stripped Release Binary Size** | `<= 20.0 MiB` | **`9.18 MiB`** (includes 124 embedded SHA-256 digests + `toml_edit`) |
 | **1,000-Element SVG Structural Parse** (`bench`) | `< 15.0 ms` (50 ms CI) | **`2.48 ms`** |
