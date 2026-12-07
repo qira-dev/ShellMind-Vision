@@ -52,7 +52,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cargo install --locked cargo-cyclonedx
-          cargo cyclonedx --format json --override-filename "shellmind-vision-${GITHUB_REF_NAME}.cdx"
+          cargo cyclonedx --format json --top-level --override-filename "shellmind-vision-${GITHUB_REF_NAME}.cdx"
           mkdir -p target/sbom
           mv "shellmind-vision-${GITHUB_REF_NAME}.cdx.json" target/sbom/
 
