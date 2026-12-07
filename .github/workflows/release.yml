@@ -133,12 +133,16 @@ jobs:
           fi
 
       - name: Optional macOS Developer ID Code Sign & Notarization (secret-gated)
-        if: matrix.os == 'macos-latest' && env.APPLE_DEVELOPER_ID != ''
+        if: matrix.os == 'macos-latest'
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
         shell: bash
         run: |
+          if [ -z "$APPLE_DEVELOPER_ID" ]; then
+            echo "APPLE_DEVELOPER_ID secret not set; skipping Developer ID signing."
+            exit 0
+          fi
           codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" \
             "target/${{ matrix.target }}/release/shellmind-vision"
           if [ -n "$APPLE_NOTARY_KEYCHAIN_PROFILE" ]; then
