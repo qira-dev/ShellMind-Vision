@@ -227,7 +227,7 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     let monitors_text = res_json["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(monitors_text.contains("mon-left-hidpi"));
 
-    // 7. observe_ui with include_som_image: true returns a real PNG base64 overlay
+    // 7. observe_ui(include_som_image) emits a native MCP image block, not inline JSON base64
     let som_json: Value = rpc(json!({
         "jsonrpc": "2.0",
         "id": 6,
@@ -239,10 +239,54 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     .json()
     .await
     .unwrap();
-    let som_b64 = som_json["result"]["structuredContent"]["som_image_png_base64"]
+    let som_content = som_json["result"]["content"].as_array().unwrap();
+    let som_image = som_content
+        .iter()
+        .find(|block| block["type"] == "image")
+        .expect("observe_ui must emit a native image content block");
+    assert_eq!(som_image["mimeType"], "image/png");
+    let som_b64 = som_image["data"].as_str().unwrap();
+    assert_ne!(som_b64.len(), 0);
+    let som_structured = &som_json["result"]["structuredContent"];
+    assert!(
+        som_structured.get("som_image_png_base64").is_none(),
+        "inline base64 must be omitted by default"
+    );
+    assert_eq!(som_structured["som_image"]["format"], "png");
+    assert_eq!(som_structured["som_image"]["mime_type"], "image/png");
+    let som_text = som_content
+        .iter()
+        .find(|block| block["type"] == "text")
+        .unwrap()["text"]
         .as_str()
         .unwrap();
-    assert_ne!(som_b64.len(), 0);
+    assert!(
+        !som_text.contains(som_b64),
+        "text JSON must not duplicate the image base64 payload"
+    );
+
+    // 7b. Legacy callers explicitly requesting inline_base64 still get the historical field
+    let legacy_som: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 66,
+        "method": "tools/call",
+        "params": {
+            "name": "observe_ui",
+            "arguments": { "window_id": "win-1", "include_som_image": true, "inline_base64": true }
+        }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_ne!(
+        legacy_som["result"]["structuredContent"]["som_image_png_base64"]
+            .as_str()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // 8. inspect_svg parses a real SVG file on disk via roxmltree + kurbo
     let svg_path = std::env::temp_dir().join(format!("smv-mcp-svg-{}.svg", uuid::Uuid::new_v4()));
@@ -760,6 +804,378 @@ async fn occluded_window_fails_closed_without_auto_focus_and_raises_with_auto_fo
         .unwrap();
     assert!(!win.minimized, "auto_focus must unminimize the target");
     assert!(win.focused, "auto_focus must focus the target");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn screenshot_emits_native_mcp_image_content_block_without_base64_in_text_json() {
+    let addr = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let mcp_url = format!("http://{addr}/mcp");
+    let rpc = |body: Value| {
+        client
+            .post(&mcp_url)
+            .header("Authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+    };
+
+    let shot: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "screenshot", "arguments": { "window_id": "win-1" } }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+
+    let content = shot["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "text block + one native image block");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let b64 = content[1]["data"].as_str().unwrap();
+    assert_ne!(b64.len(), 0);
+
+    let structured = &shot["result"]["structuredContent"];
+    assert_eq!(structured["ok"], true);
+    assert_eq!(structured["mime_type"], "image/png");
+    assert!(structured["width"].as_u64().unwrap() > 0);
+    assert!(structured["height"].as_u64().unwrap() > 0);
+    assert!(structured["bytes"].as_u64().unwrap() > 0);
+    assert_ne!(structured["sha256"].as_str().unwrap().len(), 0);
+    assert!(structured["transform"].is_object());
+    assert!(
+        structured.get("image_base64").is_none(),
+        "screenshot must not inline base64 in the text JSON by default"
+    );
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains(b64),
+        "text JSON must not duplicate the image payload"
+    );
+
+    // Legacy callers that explicitly request inline_base64 still receive the historical field
+    // while ALSO getting the native image block.
+    let legacy: Value = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "screenshot",
+            "arguments": { "window_id": "win-1", "inline_base64": true }
+        }
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_ne!(
+        legacy["result"]["structuredContent"]["image_base64"]
+            .as_str()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        legacy["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["type"] == "image")
+    );
+}
+
+#[tokio::test]
+async fn dry_run_validates_policy_and_resolves_window_relative_coords_without_mutating() {
+    use shellmind_core::{ErrorCode, IdSpace, LogicalRect, WindowInfo};
+
+    let base = std::env::temp_dir().join(format!("smv-dry-run-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+
+    let backend = Arc::new(MockPlatformBackend::new());
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // Mock win-1 bounds are (100, 80): relative (40, 30) resolves to logical (140, 110).
+    let click = runtime
+        .call_tool(
+            "click",
+            json!({
+                "x": 40.0, "y": 30.0,
+                "window_id": "win-1", "relative": true, "dry_run": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(click["ok"], true);
+    assert_eq!(click["dry_run"], true);
+    assert_eq!(click["would_execute"]["point"]["x"], 140.0);
+    assert_eq!(click["would_execute"]["point"]["y"], 110.0);
+
+    let drag = runtime
+        .call_tool(
+            "drag",
+            json!({
+                "from_x": 5.0, "from_y": 6.0,
+                "to_x": 25.0, "to_y": 26.0,
+                "window_id": "win-1", "relative": true, "dry_run": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drag["would_execute"]["from"]["x"], 105.0);
+    assert_eq!(drag["would_execute"]["from"]["y"], 86.0);
+    assert_eq!(drag["would_execute"]["to"]["x"], 125.0);
+    assert_eq!(drag["would_execute"]["to"]["y"], 106.0);
+
+    let scroll = runtime
+        .call_tool(
+            "scroll",
+            json!({
+                "x": 10.0, "y": 20.0,
+                "window_id": "win-1", "relative": true,
+                "delta_y": 3.0, "dry_run": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scroll["would_execute"]["point"]["x"], 110.0);
+    assert_eq!(scroll["would_execute"]["point"]["y"], 100.0);
+
+    // Semantic dry runs must resolve refs and report the intended mode without executing.
+    let obs = runtime
+        .call_tool("observe_ui", json!({ "window_id": "win-1" }))
+        .await
+        .unwrap();
+    let snap_id = obs["snapshot_id"].as_str().unwrap().to_string();
+
+    let act = runtime
+        .call_tool(
+            "act",
+            json!({ "ref": "@e4", "action": "click", "snapshot_id": snap_id, "dry_run": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act["would_execute"]["mode"], "background_a11y");
+
+    let fill = runtime
+        .call_tool(
+            "fill",
+            json!({ "ref": "@e2", "text": "secret", "snapshot_id": snap_id, "dry_run": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fill["would_execute"]["text_chars"], 6);
+    assert_eq!(fill["would_execute"]["mode"], "background_a11y");
+
+    let typed = runtime
+        .call_tool("type_text", json!({ "text": "hello", "dry_run": true }))
+        .await
+        .unwrap();
+    assert_eq!(typed["would_execute"]["text_chars"], 5);
+
+    let pressed = runtime
+        .call_tool("press_key", json!({ "key": "Return", "dry_run": true }))
+        .await
+        .unwrap();
+    assert_eq!(pressed["would_execute"]["chord"]["key"], "Return");
+
+    let batch = runtime
+        .call_tool(
+            "batch_actions",
+            json!({
+                "dry_run": true,
+                "steps": [
+                    { "tool": "click", "args": { "x": 1.0, "y": 1.0 } },
+                    { "tool": "type_text", "args": { "text": "x" } }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["dry_run"], true);
+    assert_eq!(batch["would_execute"]["steps"].as_array().unwrap().len(), 2);
+
+    // Nothing was injected and no A11y node was mutated.
+    assert!(
+        backend.input_log().is_empty(),
+        "dry_run must never inject hardware input"
+    );
+    let after = runtime
+        .call_tool("observe_ui", json!({ "window_id": "win-1" }))
+        .await
+        .unwrap();
+    let username = after["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|el| el["name"] == "Username")
+        .unwrap();
+    assert_eq!(username["value"], "");
+
+    // Policy still fails closed in simulation mode: a blocked app denies the resolved target.
+    backend.add_window(WindowInfo {
+        window_id: "win-vault".into(),
+        id_space: IdSpace::Mock,
+        pid: 4242,
+        app_id: "org.keepassxc.KeePassXC".into(),
+        title: "Vault".into(),
+        focused: true,
+        minimized: false,
+        monitor_id: Some("mon-primary".into()),
+        bounds: LogicalRect::new(600.0, 700.0, 300.0, 200.0),
+    });
+    let blocked = runtime
+        .call_tool(
+            "click",
+            json!({
+                "x": 10.0, "y": 10.0,
+                "window_id": "win-vault", "relative": true, "dry_run": true
+            }),
+        )
+        .await;
+    assert!(blocked.is_err());
+    assert_eq!(blocked.unwrap_err().code(), ErrorCode::PolicyDenied);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn auto_scroll_performs_bounded_scrolls_only_when_requested() {
+    use shellmind_core::ErrorCode;
+
+    let base = std::env::temp_dir().join(format!("smv-auto-scroll-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let backend = Arc::new(MockPlatformBackend::new());
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // A needle that never appears: wait_for times out after issuing exactly `max_scrolls`.
+    let err = runtime
+        .call_tool(
+            "wait_for",
+            json!({
+                "condition": "text_appears",
+                "target": "definitely-not-present-anywhere",
+                "window_id": "win-1",
+                "timeout_ms": 260,
+                "poll_interval_ms": 40,
+                "auto_scroll": true,
+                "max_scrolls": 2
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout);
+    let scrolls: Vec<String> = backend
+        .input_log()
+        .into_iter()
+        .filter(|line| line.starts_with("scroll("))
+        .collect();
+    assert_eq!(
+        scrolls.len(),
+        2,
+        "auto_scroll must be bounded by max_scrolls: {scrolls:?}"
+    );
+    // Scrolls target the window center (win-1 bounds 100,80 800x600 -> center 500,380).
+    assert!(
+        scrolls
+            .iter()
+            .all(|line| line.starts_with("scroll(500.0,380.0")),
+        "{scrolls:?}"
+    );
+
+    // Without auto_scroll no scroll input is ever produced.
+    let before = backend
+        .input_log()
+        .iter()
+        .filter(|line| line.starts_with("scroll("))
+        .count();
+    let _ = runtime
+        .call_tool(
+            "wait_for",
+            json!({
+                "condition": "text_appears",
+                "target": "still-not-present",
+                "window_id": "win-1",
+                "timeout_ms": 120,
+                "poll_interval_ms": 40
+            }),
+        )
+        .await;
+    let after = backend
+        .input_log()
+        .iter()
+        .filter(|line| line.starts_with("scroll("))
+        .count();
+    assert_eq!(after, before);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn clipboard_image_returns_native_block_and_ocr_when_requested() {
+    // 1x1 PNG (valid minimal image) placed on the mock clipboard.
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    let base = std::env::temp_dir().join(format!("smv-clip-img-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let backend = Arc::new(MockPlatformBackend::new());
+    backend.set_clipboard_image(1, 1, TINY_PNG_B64.to_string());
+    let runtime = McpRuntime::new(
+        backend.clone(),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // Native image content block, metadata only in structured JSON.
+    let output = runtime
+        .call_tool_output_in_session(None, "clipboard_read", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].0, "image/png");
+    assert_eq!(output.images[0].1, TINY_PNG_B64);
+    assert_eq!(output.structured["clipboard"]["kind"], "image_png");
+    assert_eq!(output.structured["clipboard"]["width"], 1);
+    assert!(output.structured["clipboard"].get("png_base64").is_none());
+
+    // run_ocr decodes the PNG in RAM and routes it through the OCR engine.
+    let ocr = runtime
+        .call_tool(
+            "clipboard_read",
+            json!({ "run_ocr": true, "languages": ["eng"] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ocr["ocr"]["blocks"][0]["text"], "Sign In");
+    assert_eq!(ocr["ocr"]["engine_name"], "mock-native-ocr");
+
+    // inline_base64 remains available for legacy callers.
+    let legacy = runtime
+        .call_tool("clipboard_read", json!({ "inline_base64": true }))
+        .await
+        .unwrap();
+    assert_eq!(legacy["clipboard"]["png_base64"], TINY_PNG_B64);
 
     let _ = std::fs::remove_dir_all(&base);
 }

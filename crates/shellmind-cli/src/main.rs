@@ -817,6 +817,7 @@ async fn run_benchmarks(backend: &Arc<dyn PlatformBackend>) -> serde_json::Value
         timed_out: false,
         frame_sha256: None,
         a11y_warming: false,
+        frame_thumb: None,
     };
     let full_bytes = serde_json::to_string(&snap).map_or(0, |s| s.len());
     let compact = snap.to_compact(CompactFormat::Yaml, 250, 32 * 1024);

@@ -22,8 +22,9 @@ pub use error::{ActionState, ErrorCode, ErrorPayload, Result, VisionError};
 pub use input_guard::{HeldKey, HeldMouseButton, InputGuard, InputReleaseCallback};
 pub use model::{
     A11yNode, A11yRole, A11yState, AppInfo, CapturedFrame, CheckStatus, CompactFormat,
-    CompactSnapshot, DoctorCheck, DoctorReport, ElementSource, IdSpace, ImageFormat, NativeHandle,
-    OcrBlock, OcrEngineKind, OcrWord, UiElement, UiSnapshot, VisualBox, WindowInfo,
+    CompactSnapshot, DoctorCheck, DoctorReport, ElementSource, FrameThumbnail, IdSpace,
+    ImageFormat, NativeHandle, OcrBlock, OcrEngineKind, OcrWord, UiElement, UiSnapshot, VisualBox,
+    WindowInfo,
 };
 pub use paths::AppPaths;
 pub use policy::{

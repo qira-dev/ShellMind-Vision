@@ -296,6 +296,7 @@ mod tests {
             truncated: false,
             timed_out: false,
             a11y_warming: false,
+            frame_thumb: None,
         }
     }
 

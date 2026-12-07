@@ -27,6 +27,7 @@ pub struct MockPlatformBackend {
     windows: RwLock<Vec<WindowInfo>>,
     a11y_root: RwLock<A11yNode>,
     clipboard: RwLock<String>,
+    clipboard_image: RwLock<Option<(u32, u32, String)>>,
     input_log: RwLock<Vec<String>>,
     allowlisted_apps: Vec<AppInfo>,
     frame_fill_byte: RwLock<u8>,
@@ -209,6 +210,7 @@ impl MockPlatformBackend {
             windows: RwLock::new(windows),
             a11y_root: RwLock::new(a11y_root),
             clipboard: RwLock::new(String::new()),
+            clipboard_image: RwLock::new(None),
             input_log: RwLock::new(Vec::new()),
             allowlisted_apps,
             frame_fill_byte: RwLock::new(240),
@@ -232,6 +234,19 @@ impl MockPlatformBackend {
             }
         }
         wins.push(window);
+    }
+
+    /// Places an image on the mock clipboard (`png_base64` must be a valid PNG for OCR paths).
+    /// Clears any previously set clipboard text.
+    pub fn set_clipboard_image(&self, width: u32, height: u32, png_base64: String) {
+        *self.clipboard.write() = String::new();
+        *self.clipboard_image.write() = Some((width, height, png_base64));
+    }
+
+    /// Clears mock clipboard contents (text and image).
+    pub fn clear_clipboard(&self) {
+        *self.clipboard.write() = String::new();
+        *self.clipboard_image.write() = None;
     }
 
     /// Mutates the synthetic pixel fill byte so subsequent captures produce a distinct frame SHA-256.
@@ -625,6 +640,20 @@ impl AppLauncher for MockPlatformBackend {
 #[async_trait]
 impl ClipboardProvider for MockPlatformBackend {
     async fn read(&self, max_bytes: usize) -> Result<ClipboardContent> {
+        if let Some((width, height, png_base64)) = self.clipboard_image.read().clone() {
+            if png_base64.len() > max_bytes {
+                return Err(VisionError::PayloadTooLarge(format!(
+                    "clipboard image {} bytes exceeds cap {}",
+                    png_base64.len(),
+                    max_bytes
+                )));
+            }
+            return Ok(ClipboardContent::ImagePng {
+                width,
+                height,
+                png_base64,
+            });
+        }
         let text = self.clipboard.read().clone();
         if text.is_empty() {
             return Ok(ClipboardContent::Empty);
@@ -700,7 +729,7 @@ impl PlatformBackend for MockPlatformBackend {
             native_ocr: true,
             native_ocr_languages: vec!["eng".into()],
             unicode_input: true,
-            clipboard_image: false,
+            clipboard_image: true,
         }
     }
 

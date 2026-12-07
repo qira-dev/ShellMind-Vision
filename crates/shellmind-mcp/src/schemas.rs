@@ -4,6 +4,52 @@ use serde_json::Value;
 use shellmind_core::{A11yRole, CompactFormat, ImageFormat, LogicalRect, OcrEngineKind};
 use shellmind_platform::{ClickKind, Modifier, MouseButton};
 
+/// MCP `2025-11-25` behavioral annotations describing a tool's side effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    /// The tool performs no side effects (pure observation).
+    pub read_only_hint: bool,
+    /// The tool may perform destructive or irreversible changes.
+    pub destructive_hint: bool,
+    /// Repeated calls with identical arguments have identical effects.
+    pub idempotent_hint: bool,
+    /// The tool interacts with systems outside this local machine / process.
+    pub open_world_hint: bool,
+}
+
+/// Pure observation tools: no side effects, idempotent, closed-world.
+const READ_ONLY: ToolAnnotations = ToolAnnotations {
+    read_only_hint: true,
+    destructive_hint: false,
+    idempotent_hint: true,
+    open_world_hint: false,
+};
+
+/// Language/model provisioning: downloads from the network but is repeatable.
+const PROVISIONING: ToolAnnotations = ToolAnnotations {
+    read_only_hint: false,
+    destructive_hint: false,
+    idempotent_hint: true,
+    open_world_hint: true,
+};
+
+/// Non-destructive state changes (window placement, scrolling, clipboard writes).
+const STATE_CHANGE: ToolAnnotations = ToolAnnotations {
+    read_only_hint: false,
+    destructive_hint: false,
+    idempotent_hint: false,
+    open_world_hint: false,
+};
+
+/// Mutating hardware/A11y actions that may be destructive.
+const MUTATING: ToolAnnotations = ToolAnnotations {
+    read_only_hint: false,
+    destructive_hint: true,
+    idempotent_hint: false,
+    open_world_hint: false,
+};
+
 /// MCP tool descriptor emitted by `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +57,7 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub annotations: ToolAnnotations,
 }
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -52,6 +99,10 @@ pub struct ObserveUiArgs {
     /// capped by `max_nodes` and `SafetyPolicy::max_output_bytes`).
     #[serde(default = "default_true")]
     pub include_elements: bool,
+    /// Legacy compatibility: also embed the SoM PNG as inline Base64 JSON instead of only a
+    /// native MCP `image` content block (default: `false`).
+    #[serde(default)]
+    pub inline_base64: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -88,6 +139,17 @@ pub struct WaitForArgs {
     /// OCR languages when `include_ocr` is enabled.
     #[serde(default)]
     pub languages: Vec<String>,
+    /// Bounded semantic scroll search: scroll vertically inside the target window each poll
+    /// until the needle appears or `max_scrolls` is exhausted.
+    #[serde(default)]
+    pub auto_scroll: bool,
+    /// Maximum semantic scroll attempts when `auto_scroll` is enabled (default `5`, max `20`).
+    #[serde(default = "default_max_scrolls")]
+    pub max_scrolls: u32,
+}
+
+const fn default_max_scrolls() -> u32 {
+    5
 }
 
 const fn default_wait_timeout_ms() -> u64 {
@@ -122,6 +184,9 @@ pub struct ActArgs {
     /// Capture post-action snapshot & return diff.
     #[serde(default)]
     pub verify: bool,
+    /// Validate everything and return the intended action without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 const fn default_true() -> bool {
@@ -138,6 +203,9 @@ pub struct FillArgs {
     pub background: bool,
     #[serde(default)]
     pub verify: bool,
+    /// Validate everything and return the intended action without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -153,6 +221,9 @@ pub struct BatchActionsArgs {
     pub steps: Vec<BatchStep>,
     #[serde(default = "default_true")]
     pub abort_on_error: bool,
+    /// Force every mutating step into simulation mode without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 // ============================================================================
@@ -213,6 +284,10 @@ pub struct ScreenshotArgs {
     pub auto_focus: bool,
     #[serde(default)]
     pub format: ImageFormat,
+    /// Legacy compatibility: also embed the encoded image as inline Base64 JSON instead of
+    /// only a native MCP `image` content block (default: `false`).
+    #[serde(default)]
+    pub inline_base64: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -287,12 +362,20 @@ pub struct ClickArgs {
     pub y: Option<f64>,
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
+    /// Window whose origin anchors `(x, y)` when `relative` is true (defaults to focused window).
+    pub window_id: Option<String>,
+    /// Interpret `(x, y)` as window-relative logical coordinates.
+    #[serde(default)]
+    pub relative: bool,
     #[serde(default = "default_mouse_left")]
     pub button: MouseButton,
     #[serde(default = "default_click_single")]
     pub kind: ClickKind,
     #[serde(default)]
     pub modifiers: Vec<Modifier>,
+    /// Validate everything and return the intended click without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 const fn default_mouse_left() -> MouseButton {
@@ -309,10 +392,18 @@ pub struct DragArgs {
     pub from_y: f64,
     pub to_x: f64,
     pub to_y: f64,
+    /// Window whose origin anchors both points when `relative` is true (defaults to focused window).
+    pub window_id: Option<String>,
+    /// Interpret both points as window-relative logical coordinates.
+    #[serde(default)]
+    pub relative: bool,
     #[serde(default = "default_mouse_left")]
     pub button: MouseButton,
     #[serde(default = "default_drag_ms")]
     pub duration_ms: u64,
+    /// Validate everything and return the intended drag without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 const fn default_drag_ms() -> u64 {
@@ -323,15 +414,26 @@ const fn default_drag_ms() -> u64 {
 pub struct ScrollArgs {
     pub x: f64,
     pub y: f64,
+    /// Window whose origin anchors `(x, y)` when `relative` is true (defaults to focused window).
+    pub window_id: Option<String>,
+    /// Interpret `(x, y)` as window-relative logical coordinates.
+    #[serde(default)]
+    pub relative: bool,
     #[serde(default)]
     pub delta_x: f64,
     #[serde(default)]
     pub delta_y: f64,
+    /// Validate everything and return the intended scroll without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TypeTextArgs {
     pub text: String,
+    /// Validate everything and report the intended typing without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -339,6 +441,9 @@ pub struct PressKeyArgs {
     #[serde(default)]
     pub modifiers: Vec<Modifier>,
     pub key: String,
+    /// Validate everything and report the intended chord without touching the desktop.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 // ============================================================================
@@ -348,6 +453,16 @@ pub struct PressKeyArgs {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ClipboardReadArgs {
     pub max_bytes: Option<usize>,
+    /// Run OCR over image clipboard contents and return text blocks.
+    #[serde(default)]
+    pub run_ocr: bool,
+    /// OCR language codes used when `run_ocr` is enabled.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Legacy compatibility: embed image Base64 inline instead of only a native MCP `image`
+    /// content block (default: `false`).
+    #[serde(default)]
+    pub inline_base64: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -382,173 +497,207 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             name: "observe_ui".into(),
             description: "Capture window/desktop in RAM + walk native A11y tree + optional OCR fusion, returning compact @e1..@eN refs and optional UI diff.".into(),
             input_schema: schema_value::<ObserveUiArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "query_ui".into(),
             description: "Semantic selector query across live UI returning matching @eN refs.".into(),
             input_schema: schema_value::<QueryUiArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "wait_for".into(),
             description: "Adaptive waiter for text, element, window, or screen changes.".into(),
             input_schema: schema_value::<WaitForArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "get_ui_diff".into(),
             description: "Compute structural and textual delta between two UI snapshots.".into(),
             input_schema: schema_value::<GetUiDiffArgs>(),
+            annotations: READ_ONLY,
         },
         // Category B (3)
         ToolDefinition {
             name: "act".into(),
             description: "Unified semantic action on an @eN ref (prefers silent background A11y invoke before hardware input).".into(),
             input_schema: schema_value::<ActArgs>(),
+            annotations: MUTATING,
         },
         ToolDefinition {
             name: "fill".into(),
             description: "Set text into an input @eN ref with password masking and optional post-action verification.".into(),
             input_schema: schema_value::<FillArgs>(),
+            annotations: MUTATING,
         },
         ToolDefinition {
             name: "batch_actions".into(),
             description: "Execute a deterministic multi-step action sequence in one MCP roundtrip.".into(),
             input_schema: schema_value::<BatchActionsArgs>(),
+            annotations: MUTATING,
         },
         // Category C (6)
         ToolDefinition {
             name: "screenshot_and_ocr".into(),
             description: "Capture RAM frame and run script-aware hybrid OCR with canonical logical bounding boxes.".into(),
             input_schema: schema_value::<ScreenshotAndOcrArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "inspect_image_ocr".into(),
             description: "Run OCR and UI box detection on one or more local image files.".into(),
             input_schema: schema_value::<InspectImageOcrArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "find_text_in_image".into(),
             description: "Locate exact word-span bounding boxes and centers for target substrings in an image.".into(),
             input_schema: schema_value::<FindTextInImageArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "inspect_svg".into(),
             description: "Parse SVG with roxmltree+kurbo returning viewBox-mapped text and shape bounding boxes.".into(),
             input_schema: schema_value::<InspectSvgArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "screenshot".into(),
             description: "Capture desktop, monitor, window, or region in RAM as PNG/JPEG/WebP.".into(),
             input_schema: schema_value::<ScreenshotArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "ensure_language".into(),
             description: "Gate 0 language manager: English (eng) is default; list, download (124+ languages), and auto-activate secondary OCR languages (e.g. 'ben', 'hin', 'jpn', 'all') with zero daemon restart.".into(),
             input_schema: schema_value::<EnsureLanguageArgs>(),
+            annotations: PROVISIONING,
         },
         // Category D (9)
         ToolDefinition {
             name: "list_monitors".into(),
             description: "List connected monitors with logical bounds, physical pixels, and DPI scale.".into(),
             input_schema: schema_value::<EmptyArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "list_windows".into(),
             description: "List visible windows with canonical window_id, pid, app_id, title, and logical bounds.".into(),
             input_schema: schema_value::<EmptyArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "focused_window".into(),
             description: "Return metadata for the currently focused window.".into(),
             input_schema: schema_value::<EmptyArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "list_apps".into(),
             description: "List running GUI applications and allowlisted launchable apps.".into(),
             input_schema: schema_value::<EmptyArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "launch_app".into(),
             description: "Launch an allowlisted installed application and wait for its new window.".into(),
             input_schema: schema_value::<LaunchAppArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "activate_window".into(),
             description: "Focus and unminimize a target window.".into(),
             input_schema: schema_value::<WindowIdArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "move_window".into(),
             description: "Move a window to validated logical coordinates.".into(),
             input_schema: schema_value::<MoveWindowArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "resize_window".into(),
             description: "Resize a window in validated logical dimensions.".into(),
             input_schema: schema_value::<ResizeWindowArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "close_window".into(),
             description: "Gracefully close a target window (enforcing safety policy).".into(),
             input_schema: schema_value::<WindowIdArgs>(),
+            annotations: MUTATING,
         },
         // Category E (5)
         ToolDefinition {
             name: "click".into(),
             description: "Hardware mouse click at logical (x, y) or @eN ref.".into(),
             input_schema: schema_value::<ClickArgs>(),
+            annotations: MUTATING,
         },
         ToolDefinition {
             name: "drag".into(),
             description: "Interpolated mouse drag between two logical points.".into(),
             input_schema: schema_value::<DragArgs>(),
+            annotations: MUTATING,
         },
         ToolDefinition {
             name: "scroll".into(),
             description: "Horizontal/vertical scroll at logical coordinates.".into(),
             input_schema: schema_value::<ScrollArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "type_text".into(),
             description: "Lossless Unicode text typing (English, Bengali, CJK, Emoji).".into(),
             input_schema: schema_value::<TypeTextArgs>(),
+            annotations: MUTATING,
         },
         ToolDefinition {
             name: "press_key".into(),
             description: "Send normalized cross-OS key chords (Mod+ maps to Cmd on macOS, Ctrl on Linux/Windows).".into(),
             input_schema: schema_value::<PressKeyArgs>(),
+            annotations: MUTATING,
         },
         // Category F (4)
         ToolDefinition {
             name: "clipboard_read".into(),
             description: "Read clipboard text or image metadata with size cap.".into(),
             input_schema: schema_value::<ClipboardReadArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "clipboard_write".into(),
             description: "Write text to the OS clipboard.".into(),
             input_schema: schema_value::<ClipboardWriteArgs>(),
+            annotations: STATE_CHANGE,
         },
         ToolDefinition {
             name: "deep_a11y_tree".into(),
             description: "Bounded native accessibility tree walk (AT-SPI2 / Win32 UIA / macOS AX).".into(),
             input_schema: schema_value::<DeepA11yTreeArgs>(),
+            annotations: READ_ONLY,
         },
         ToolDefinition {
             name: "a11y_invoke_node".into(),
             description: "Invoke a native accessibility node directly with stale-node fingerprint verification.".into(),
             input_schema: schema_value::<A11yInvokeNodeArgs>(),
+            annotations: MUTATING,
         },
         // Category G (1)
         ToolDefinition {
             name: "doctor".into(),
             description: "Run live OS/compositor, permission, capture, OCR, and DPI self-diagnostics.".into(),
             input_schema: schema_value::<EmptyArgs>(),
+            annotations: READ_ONLY,
         },
     ]
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
 
     #[test]
@@ -564,5 +713,94 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn all_32_tools_declare_accurate_mcp_annotations() {
+        let tools = all_tool_definitions();
+        assert_eq!(tools.len(), 32);
+        let by_name: BTreeMap<&str, ToolAnnotations> = tools
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool.annotations))
+            .collect();
+        assert_eq!(by_name.len(), 32, "tool names must be unique");
+
+        let expect = |names: &[&str], expected: ToolAnnotations, label: &str| {
+            for name in names {
+                let actual = by_name
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing tool {name}"));
+                assert_eq!(
+                    *actual, expected,
+                    "{label} annotation mismatch for tool {name}"
+                );
+            }
+        };
+
+        let read_only_tools = [
+            "observe_ui",
+            "query_ui",
+            "wait_for",
+            "get_ui_diff",
+            "screenshot_and_ocr",
+            "inspect_image_ocr",
+            "find_text_in_image",
+            "inspect_svg",
+            "screenshot",
+            "list_monitors",
+            "list_windows",
+            "focused_window",
+            "list_apps",
+            "clipboard_read",
+            "deep_a11y_tree",
+            "doctor",
+        ];
+        let provisioning_tools = ["ensure_language"];
+        let state_change_tools = [
+            "launch_app",
+            "activate_window",
+            "move_window",
+            "resize_window",
+            "scroll",
+            "clipboard_write",
+        ];
+        let mutating_tools = [
+            "act",
+            "fill",
+            "batch_actions",
+            "close_window",
+            "click",
+            "drag",
+            "type_text",
+            "press_key",
+            "a11y_invoke_node",
+        ];
+
+        expect(&read_only_tools, READ_ONLY, "read-only");
+        expect(&provisioning_tools, PROVISIONING, "provisioning");
+        expect(&state_change_tools, STATE_CHANGE, "state-change");
+        expect(&mutating_tools, MUTATING, "mutating");
+
+        // Every tool is covered by exactly one of the four exact annotation classes above.
+        let classified: BTreeSet<&str> = read_only_tools
+            .iter()
+            .chain(provisioning_tools.iter())
+            .chain(state_change_tools.iter())
+            .chain(mutating_tools.iter())
+            .copied()
+            .collect();
+        assert_eq!(classified.len(), 32);
+        assert_eq!(
+            by_name.keys().copied().collect::<BTreeSet<_>>(),
+            classified,
+            "annotation test must classify every exposed tool"
+        );
+
+        // Wire format is camelCase per MCP 2025-11-25.
+        let json = serde_json::to_value(by_name["screenshot"]).unwrap();
+        assert_eq!(json["readOnlyHint"], true);
+        assert_eq!(json["destructiveHint"], false);
+        assert_eq!(json["idempotentHint"], true);
+        assert_eq!(json["openWorldHint"], false);
     }
 }

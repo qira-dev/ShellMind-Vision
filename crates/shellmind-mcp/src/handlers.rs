@@ -9,18 +9,18 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shellmind_core::{
     AppPaths, CacheKey, CaptureTransform, CapturedFrame, CheckStatus, CompactFormat, DoctorCheck,
-    ElementFingerprint, FileOcrCache, FrameCache, IdSpace, LogicalPoint, MAX_IMAGE_BYTES,
-    NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result, SafetyPolicy, UiSnapshot,
-    VisionError, WindowInfo, compute_ui_diff, sha256_hex,
+    ElementFingerprint, FileOcrCache, FrameCache, FrameThumbnail, IdSpace, ImageFormat,
+    LogicalPoint, MAX_IMAGE_BYTES, NativeHandle, OcrBlock, OcrEngineKind, RefRegistry, Result,
+    SafetyPolicy, UiSnapshot, VisionError, WindowInfo, compute_ui_diff, sha256_hex,
 };
 use shellmind_platform::{
-    A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, KeyChord, Modifier, MouseButton,
-    PlatformBackend,
+    A11yAction, A11yWalkOptions, CaptureTarget, ClickKind, ClipboardContent, KeyChord, Modifier,
+    MouseButton, PlatformBackend,
 };
 use shellmind_vision::{
-    OcrRouter, detect_visual_boxes, encode_rgba, ensure_languages_with_state, find_text_in_blocks,
-    frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file, probe_tesseract_binary,
-    render_som_overlay_png, resolve_effective_languages,
+    OcrRouter, decode_image_bytes, detect_visual_boxes, encode_rgba, ensure_languages_with_state,
+    find_text_in_blocks, frame_to_rgba, fuse_tri_layer, inspect_svg_file, load_image_file,
+    probe_tesseract_binary, render_som_overlay_png, resolve_effective_languages,
 };
 use uuid::Uuid;
 
@@ -48,6 +48,21 @@ const COLD_A11Y_MIN_NODES: usize = 5;
 const COLD_A11Y_RETRY_DELAY: Duration = Duration::from_millis(200);
 /// Delay after `auto_focus` activation so the compositor can raise/restack the target window.
 const AUTO_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
+
+/// Semantic actions accepted by the `act` tool.
+const VALID_ACT_ACTIONS: [&str; 11] = [
+    "click",
+    "press",
+    "double_click",
+    "right_click",
+    "toggle",
+    "select",
+    "expand",
+    "collapse",
+    "focus",
+    "hover",
+    "scroll_into_view",
+];
 
 /// Returns true for Electron/Chromium-family app ids whose A11y tree is often empty right
 /// after process/window start until the renderer exposes its accessibility bridge.
@@ -87,6 +102,29 @@ impl fmt::Debug for McpRuntime {
             .field("binary_sha256", &self.binary_sha256)
             .field("runtime_mode", &self.runtime_mode)
             .finish_non_exhaustive()
+    }
+}
+
+/// Result of a tool call: structured JSON plus optional native MCP `image` content blocks
+/// (`(mime_type, base64_data)` pairs) that are emitted outside the text JSON payload.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallOutput {
+    pub structured: Value,
+    pub images: Vec<(String, String)>,
+}
+
+impl ToolCallOutput {
+    /// Plain JSON-only tool result.
+    pub fn text(structured: Value) -> Self {
+        Self {
+            structured,
+            images: Vec::new(),
+        }
+    }
+
+    /// Tool result carrying one or more native MCP image content blocks.
+    pub fn with_images(structured: Value, images: Vec<(String, String)>) -> Self {
+        Self { structured, images }
     }
 }
 
@@ -193,12 +231,26 @@ impl McpRuntime {
         self.call_tool_in_session(None, name, args).await
     }
 
+    /// Backward-compatible value-only tool call (images are dropped from the return value).
     pub async fn call_tool_in_session(
         &self,
         session_id: Option<&str>,
         name: &str,
         args: Value,
     ) -> Result<Value> {
+        Ok(self
+            .call_tool_output_in_session(session_id, name, args)
+            .await?
+            .structured)
+    }
+
+    /// Full tool call returning structured JSON plus native MCP image content blocks.
+    pub async fn call_tool_output_in_session(
+        &self,
+        session_id: Option<&str>,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolCallOutput> {
         let canonical = match name {
             "deep_atspi_tree" => "deep_a11y_tree",
             "atspi_invoke_node" => "a11y_invoke_node",
@@ -206,15 +258,32 @@ impl McpRuntime {
         };
 
         match canonical {
-            // Category A
             "observe_ui" => self.handle_observe_ui(session_id, parse(args)?).await,
+            "screenshot" => self.handle_screenshot(parse(args)?).await,
+            "clipboard_read" => self.handle_clipboard_read(parse(args)?).await,
+            "batch_actions" => self.handle_batch_actions(session_id, parse(args)?).await,
+            other => self
+                .dispatch_tool_value(session_id, other, args)
+                .await
+                .map(ToolCallOutput::text),
+        }
+    }
+
+    /// Dispatches every non-image tool to its handler, returning plain JSON.
+    async fn dispatch_tool_value(
+        &self,
+        session_id: Option<&str>,
+        canonical: &str,
+        args: Value,
+    ) -> Result<Value> {
+        match canonical {
+            // Category A
             "query_ui" => self.handle_query_ui(session_id, parse(args)?).await,
             "wait_for" => self.handle_wait_for(session_id, parse(args)?).await,
             "get_ui_diff" => self.handle_get_ui_diff(session_id, &parse(args)?),
             // Category B
             "act" => self.handle_act(session_id, parse(args)?).await,
             "fill" => self.handle_fill(session_id, parse(args)?).await,
-            "batch_actions" => self.handle_batch_actions(session_id, parse(args)?).await,
             // Category C
             "screenshot_and_ocr" => self.handle_screenshot_and_ocr(parse(args)?).await,
             "inspect_image_ocr" => self.handle_inspect_image_ocr(parse(args)?).await,
@@ -224,7 +293,6 @@ impl McpRuntime {
                 let res = inspect_svg_file(Path::new(&a.file_path), a.include_shapes)?;
                 Ok(json!({ "ok": true, "svg": res }))
             }
-            "screenshot" => self.handle_screenshot(parse(args)?).await,
             "ensure_language" => self.handle_ensure_language(parse(args)?).await,
             // Category D
             "list_monitors" => {
@@ -300,13 +368,36 @@ impl McpRuntime {
             "click" => self.handle_click(session_id, parse(args)?).await,
             "drag" => {
                 let a: DragArgs = parse(args)?;
-                let from = LogicalPoint::new(a.from_x, a.from_y);
-                let to = LogicalPoint::new(a.to_x, a.to_y);
+                let (from, to) = if a.relative {
+                    let win = self.resolve_relative_window(a.window_id.as_deref()).await?;
+                    (
+                        LogicalPoint::new(win.bounds.x + a.from_x, win.bounds.y + a.from_y),
+                        LogicalPoint::new(win.bounds.x + a.to_x, win.bounds.y + a.to_y),
+                    )
+                } else {
+                    (
+                        LogicalPoint::new(a.from_x, a.from_y),
+                        LogicalPoint::new(a.to_x, a.to_y),
+                    )
+                };
                 from.validate()?;
                 to.validate()?;
                 self.authorize_point(from).await?;
                 self.authorize_point(to).await?;
                 let duration_ms = a.duration_ms.min(MAX_DRAG_DURATION_MS);
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "drag",
+                            "from": from,
+                            "to": to,
+                            "button": a.button,
+                            "duration_ms": duration_ms
+                        }
+                    }));
+                }
                 let _input_lock = self.input_mutex.lock().await;
                 self.backend
                     .input()
@@ -316,9 +407,26 @@ impl McpRuntime {
             }
             "scroll" => {
                 let a: ScrollArgs = parse(args)?;
-                let pt = LogicalPoint::new(a.x, a.y);
+                let pt = if a.relative {
+                    let win = self.resolve_relative_window(a.window_id.as_deref()).await?;
+                    LogicalPoint::new(win.bounds.x + a.x, win.bounds.y + a.y)
+                } else {
+                    LogicalPoint::new(a.x, a.y)
+                };
                 pt.validate()?;
                 self.authorize_point(pt).await?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "scroll",
+                            "point": pt,
+                            "delta_x": a.delta_x,
+                            "delta_y": a.delta_y
+                        }
+                    }));
+                }
                 let _input_lock = self.input_mutex.lock().await;
                 self.backend
                     .input()
@@ -329,6 +437,16 @@ impl McpRuntime {
             "type_text" => {
                 let a: TypeTextArgs = parse(args)?;
                 self.authorize_focused().await?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "type_text",
+                            "text_chars": a.text.chars().count()
+                        }
+                    }));
+                }
                 let _input_lock = self.input_mutex.lock().await;
                 self.backend.input().type_text(&a.text).await?;
                 Ok(json!({ "ok": true, "chars": a.text.chars().count() }))
@@ -340,20 +458,21 @@ impl McpRuntime {
                     modifiers: a.modifiers,
                     key: a.key,
                 };
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "press_key",
+                            "chord": chord
+                        }
+                    }));
+                }
                 let _input_lock = self.input_mutex.lock().await;
                 self.backend.input().press_key(&chord).await?;
                 Ok(json!({ "ok": true, "chord": chord }))
             }
             // Category F
-            "clipboard_read" => {
-                let a: ClipboardReadArgs = parse(args)?;
-                let cap = a
-                    .max_bytes
-                    .unwrap_or(self.policy.max_clipboard_bytes)
-                    .min(self.policy.max_clipboard_bytes);
-                let content = self.backend.clipboard().read(cap).await?;
-                Ok(json!({ "ok": true, "clipboard": content }))
-            }
             "clipboard_write" => {
                 let a: ClipboardWriteArgs = parse(args)?;
                 self.backend.clipboard().write_text(&a.text).await?;
@@ -530,6 +649,17 @@ impl McpRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Resolves the window that anchors window-relative coordinates, enforcing the same
+    /// `SafetyPolicy` checks as absolute-coordinate authorization.
+    async fn resolve_relative_window(&self, window_id: Option<&str>) -> Result<WindowInfo> {
+        match self.authorize_window(window_id, false).await? {
+            Some(win) => Ok(win),
+            None => Err(VisionError::WindowNotFound(
+                window_id.unwrap_or("focused window").to_string(),
+            )),
+        }
     }
 
     async fn authorize_pid(&self, pid: u32) -> Result<()> {
@@ -760,6 +890,9 @@ impl McpRuntime {
             truncated: walk.truncated,
             timed_out: walk.timed_out,
             frame_sha256: frame.as_ref().map(|f| f.sha256.clone()),
+            frame_thumb: frame
+                .as_ref()
+                .and_then(|f| FrameThumbnail::from_rgba(f.width, f.height, &f.rgba)),
             a11y_warming,
         };
         // Post-fusion scrubbing: mask any OCR/fused element or OCR block overlapping a password input.
@@ -775,7 +908,7 @@ impl McpRuntime {
         &self,
         session_id: Option<&str>,
         args: ObserveUiArgs,
-    ) -> Result<Value> {
+    ) -> Result<ToolCallOutput> {
         let (snapshot, frame) = self
             .capture_snapshot(
                 session_id,
@@ -801,7 +934,10 @@ impl McpRuntime {
             .and_then(|prev_id| self.refs.get_snapshot(prev_id))
             .map(|prev| compute_ui_diff(&prev, &snapshot));
 
-        let som_image_png_base64 = if args.include_som_image
+        let mut images: Vec<(String, String)> = Vec::new();
+        let mut som_image_meta = Value::Null;
+        let mut legacy_som_base64: Option<String> = None;
+        if args.include_som_image
             && let Some(ref f) = frame
         {
             let rgba = frame_to_rgba(f)?;
@@ -813,10 +949,19 @@ impl McpRuntime {
                     MAX_IMAGE_BYTES
                 )));
             }
-            Some(base64::engine::general_purpose::STANDARD.encode(png))
-        } else {
-            None
-        };
+            let base64_data = base64::engine::general_purpose::STANDARD.encode(&png);
+            som_image_meta = json!({
+                "format": "png",
+                "mime_type": "image/png",
+                "bytes": png.len(),
+                "sha256": sha256_hex(&png)
+            });
+            if args.inline_base64 {
+                som_image_meta["image_base64"] = json!(base64_data);
+                legacy_som_base64 = Some(base64_data.clone());
+            }
+            images.push(("image/png".to_string(), base64_data));
+        }
 
         let (elements_out, elements_truncated) = if args.include_elements {
             let (capped, was_capped) =
@@ -826,7 +971,7 @@ impl McpRuntime {
             (None, false)
         };
 
-        Ok(json!({
+        let mut structured = json!({
             "ok": true,
             "snapshot_id": snapshot.snapshot_id,
             "window": snapshot.window,
@@ -834,11 +979,15 @@ impl McpRuntime {
             "diff": diff,
             "elements": elements_out,
             "elements_truncated": elements_truncated,
-            "som_image_png_base64": som_image_png_base64,
+            "som_image": som_image_meta,
             "truncated": snapshot.truncated || elements_truncated,
             "timed_out": snapshot.timed_out,
             "a11y_warming": snapshot.a11y_warming
-        }))
+        });
+        if let Some(legacy) = legacy_som_base64 {
+            structured["som_image_png_base64"] = json!(legacy);
+        }
+        Ok(ToolCallOutput::with_images(structured, images))
     }
 
     async fn handle_query_ui(&self, session_id: Option<&str>, args: QueryUiArgs) -> Result<Value> {
@@ -964,6 +1113,9 @@ impl McpRuntime {
         let clamped_timeout = args.timeout_ms.clamp(50, MAX_WAIT_TIMEOUT_MS);
         let deadline = Duration::from_millis(clamped_timeout);
         let poll = Duration::from_millis(args.poll_interval_ms.clamp(25, 1000));
+        let max_scrolls = args.max_scrolls.min(20);
+        let mut scrolls_done = 0_u32;
+        let scroll_search = args.auto_scroll && matches!(cond, "element_appears" | "text_appears");
 
         if cond == "window_opens" {
             loop {
@@ -1054,6 +1206,21 @@ impl McpRuntime {
                     args.condition
                 )));
             }
+            // Bounded semantic scroll search: nudge the target window down one step per poll
+            // until either the needle appears or `max_scrolls` is exhausted.
+            if scroll_search
+                && scrolls_done < max_scrolls
+                && let Some(win) = self
+                    .authorize_window(args.window_id.as_deref(), false)
+                    .await?
+            {
+                let center = win.bounds.center();
+                {
+                    let _input_lock = self.input_mutex.lock().await;
+                    self.backend.input().scroll(center, 0.0, 4.0).await?;
+                }
+                scrolls_done += 1;
+            }
             tokio::time::sleep(poll).await;
         }
     }
@@ -1091,6 +1258,33 @@ impl McpRuntime {
         }
         if let Some(ref handle) = entry.element.native_handle {
             self.authorize_pid(handle.pid).await?;
+        }
+
+        if !VALID_ACT_ACTIONS.contains(&args.action.as_str()) {
+            return Err(VisionError::InvalidInput(format!(
+                "unsupported action '{}' for act",
+                args.action
+            )));
+        }
+
+        if args.dry_run {
+            let background_eligible = args.background
+                && args.action != "hover"
+                && entry.element.native_handle.is_some()
+                && parse_a11y_action(&args.action, None).is_ok();
+            if !background_eligible {
+                self.authorize_point(entry.element.logical_center).await?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "would_execute": {
+                    "ref": entry.element.ref_id,
+                    "action": args.action,
+                    "mode": if background_eligible { "background_a11y" } else { "hardware_input" },
+                    "point": entry.element.logical_center
+                }
+            }));
         }
 
         let mut used_background = false;
@@ -1201,6 +1395,22 @@ impl McpRuntime {
             self.authorize_pid(handle.pid).await?;
         }
 
+        if args.dry_run {
+            let background_eligible = args.background && entry.element.native_handle.is_some();
+            if !background_eligible {
+                self.authorize_point(entry.element.logical_center).await?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "would_execute": {
+                    "ref": entry.element.ref_id,
+                    "text_chars": args.text.chars().count(),
+                    "mode": if background_eligible { "background_a11y" } else { "hardware_input" }
+                }
+            }));
+        }
+
         let mut used_background = false;
         if args.background
             && let Some(handle) = &entry.element.native_handle
@@ -1290,28 +1500,33 @@ impl McpRuntime {
         &self,
         session_id: Option<&str>,
         args: BatchActionsArgs,
-    ) -> Result<Value> {
+    ) -> Result<ToolCallOutput> {
         if args.steps.len() > MAX_BATCH_STEPS {
             return Err(VisionError::InvalidInput(format!(
                 "batch_actions accepts at most {MAX_BATCH_STEPS} steps (got {})",
                 args.steps.len()
             )));
         }
+        let dry_run = args.dry_run;
 
         let mut results = Vec::with_capacity(args.steps.len());
+        let mut images: Vec<(String, String)> = Vec::new();
         let mut all_ok = true;
         for (idx, step) in args.steps.into_iter().enumerate() {
             if step.tool == "batch_actions" {
                 let err =
                     VisionError::InvalidInput("nested batch_actions calls are forbidden".into());
                 if args.abort_on_error {
-                    return Ok(json!({
-                        "ok": false,
-                        "aborted_at_step": idx,
-                        "failed_tool": step.tool,
-                        "error": err.to_payload(),
-                        "steps": results
-                    }));
+                    return Ok(ToolCallOutput::with_images(
+                        json!({
+                            "ok": false,
+                            "aborted_at_step": idx,
+                            "failed_tool": step.tool,
+                            "error": err.to_payload(),
+                            "steps": results
+                        }),
+                        images,
+                    ));
                 }
                 all_ok = false;
                 results.push(json!({
@@ -1322,8 +1537,19 @@ impl McpRuntime {
                 }));
                 continue;
             }
-            match Box::pin(self.call_tool_in_session(session_id, &step.tool, step.args)).await {
-                Ok(res) => {
+
+            // Simulation mode forces every nested mutating step to validate without executing.
+            let mut step_args = step.args;
+            if dry_run && let Some(object) = step_args.as_object_mut() {
+                object.insert("dry_run".to_string(), json!(true));
+            }
+
+            match Box::pin(self.call_tool_output_in_session(session_id, &step.tool, step_args))
+                .await
+            {
+                Ok(output) => {
+                    images.extend(output.images);
+                    let res = output.structured;
                     let step_ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     results.push(json!({
                         "step": idx,
@@ -1334,12 +1560,15 @@ impl McpRuntime {
                     if !step_ok {
                         all_ok = false;
                         if args.abort_on_error {
-                            return Ok(json!({
-                                "ok": false,
-                                "aborted_at_step": idx,
-                                "failed_tool": step.tool,
-                                "steps": results
-                            }));
+                            return Ok(ToolCallOutput::with_images(
+                                json!({
+                                    "ok": false,
+                                    "aborted_at_step": idx,
+                                    "failed_tool": step.tool,
+                                    "steps": results
+                                }),
+                                images,
+                            ));
                         }
                     }
                 }
@@ -1354,21 +1583,34 @@ impl McpRuntime {
                     }));
                     if args.abort_on_error {
                         // Return completed prior steps alongside the failure so side effects are never lost.
-                        return Ok(json!({
-                            "ok": false,
-                            "aborted_at_step": idx,
-                            "failed_tool": step.tool,
-                            "error": payload,
-                            "steps": results
-                        }));
+                        return Ok(ToolCallOutput::with_images(
+                            json!({
+                                "ok": false,
+                                "aborted_at_step": idx,
+                                "failed_tool": step.tool,
+                                "error": payload,
+                                "steps": results
+                            }),
+                            images,
+                        ));
                     }
                 }
             }
         }
-        Ok(json!({ "ok": all_ok, "steps": results }))
+
+        let structured = if dry_run {
+            json!({
+                "ok": all_ok,
+                "dry_run": true,
+                "would_execute": { "steps": results }
+            })
+        } else {
+            json!({ "ok": all_ok, "steps": results })
+        };
+        Ok(ToolCallOutput::with_images(structured, images))
     }
 
-    async fn handle_screenshot(&self, args: ScreenshotArgs) -> Result<Value> {
+    async fn handle_screenshot(&self, args: ScreenshotArgs) -> Result<ToolCallOutput> {
         let target = resolve_capture_target(args.window_id, args.monitor_id, args.region);
         if let Some(win) = self.authorize_capture_target(&target).await? {
             self.ensure_window_capturable(&win, args.auto_focus).await?;
@@ -1383,17 +1625,101 @@ impl McpRuntime {
                 MAX_IMAGE_BYTES
             )));
         }
+        let mime = image_format_mime(args.format);
         let image_base64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
-        Ok(json!({
+        let mut structured = json!({
             "ok": true,
             "width": frame.width,
             "height": frame.height,
             "format": args.format,
+            "mime_type": mime,
             "sha256": frame.sha256,
             "transform": frame.transform,
-            "bytes": encoded.len(),
-            "image_base64": image_base64
-        }))
+            "bytes": encoded.len()
+        });
+        if args.inline_base64 {
+            structured["image_base64"] = json!(image_base64);
+        }
+        Ok(ToolCallOutput::with_images(
+            structured,
+            vec![(mime.to_string(), image_base64)],
+        ))
+    }
+
+    async fn handle_clipboard_read(&self, args: ClipboardReadArgs) -> Result<ToolCallOutput> {
+        let cap = args
+            .max_bytes
+            .unwrap_or(self.policy.max_clipboard_bytes)
+            .min(self.policy.max_clipboard_bytes);
+        let content = self.backend.clipboard().read(cap).await?;
+        let ClipboardContent::ImagePng {
+            width,
+            height,
+            png_base64,
+        } = content
+        else {
+            return Ok(ToolCallOutput::text(
+                json!({ "ok": true, "clipboard": content }),
+            ));
+        };
+
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&png_base64)
+            .map_err(|e| {
+                VisionError::InvalidInput(format!("invalid clipboard image base64: {e}"))
+            })?;
+        let mut structured = json!({
+            "ok": true,
+            "clipboard": {
+                "kind": "image_png",
+                "width": width,
+                "height": height,
+                "mime_type": "image/png",
+                "bytes": png_bytes.len()
+            }
+        });
+        if args.inline_base64 {
+            structured["clipboard"]["png_base64"] = json!(png_base64);
+        }
+
+        if args.run_ocr {
+            let image = decode_image_bytes(&png_bytes)?;
+            let rgba = image.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let frame = CapturedFrame {
+                width: w,
+                height: h,
+                rgba: rgba.into_raw(),
+                transform: CaptureTransform::identity(w, h),
+                captured_at: Utc::now(),
+                sha256: sha256_hex(&png_bytes),
+            };
+            let langs = resolve_effective_languages(
+                &self.paths.models_dir(),
+                &self.paths.state_dir,
+                &args.languages,
+            );
+            let outcome = self
+                .ocr_router
+                .recognize_frame(
+                    &frame,
+                    &langs,
+                    OcrEngineKind::Auto,
+                    self.backend.native_ocr(),
+                )
+                .await?;
+            structured["ocr"] = json!({
+                "engine_used": outcome.engine_used,
+                "engine_name": outcome.engine_name,
+                "languages": outcome.languages,
+                "blocks": outcome.blocks
+            });
+        }
+
+        Ok(ToolCallOutput::with_images(
+            structured,
+            vec![("image/png".to_string(), png_base64)],
+        ))
     }
 
     async fn handle_screenshot_and_ocr(&self, args: ScreenshotAndOcrArgs) -> Result<Value> {
@@ -1666,7 +1992,14 @@ impl McpRuntime {
             }
             entry.element.logical_center
         } else if let (Some(x), Some(y)) = (args.x, args.y) {
-            LogicalPoint::new(x, y)
+            if args.relative {
+                let win = self
+                    .resolve_relative_window(args.window_id.as_deref())
+                    .await?;
+                LogicalPoint::new(win.bounds.x + x, win.bounds.y + y)
+            } else {
+                LogicalPoint::new(x, y)
+            }
         } else {
             return Err(VisionError::InvalidCoordinates(
                 "click requires either (x, y) or ref".into(),
@@ -1674,6 +2007,19 @@ impl McpRuntime {
         };
         point.validate()?;
         self.authorize_point(point).await?;
+        if args.dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "would_execute": {
+                    "kind": "click",
+                    "point": point,
+                    "button": args.button,
+                    "click_kind": args.kind,
+                    "modifiers": args.modifiers
+                }
+            }));
+        }
         let _input_lock = self.input_mutex.lock().await;
         self.backend
             .input()
@@ -1742,6 +2088,14 @@ fn tesseract_install_hint() -> String {
 fn parse<T: DeserializeOwned>(val: Value) -> Result<T> {
     serde_json::from_value(val)
         .map_err(|e| VisionError::InvalidInput(format!("invalid tool arguments: {e}")))
+}
+
+const fn image_format_mime(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Webp => "image/webp",
+    }
 }
 
 fn resolve_capture_target(

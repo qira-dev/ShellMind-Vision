@@ -183,18 +183,31 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    match runtime.call_tool_in_session(session_id, name, args).await {
-        Ok(result_value) => {
-            let is_err = result_value
+    match runtime
+        .call_tool_output_in_session(session_id, name, args)
+        .await
+    {
+        Ok(output) => {
+            let is_err = output
+                .structured
                 .get("ok")
                 .and_then(Value::as_bool)
                 .is_some_and(|ok| !ok);
-            let text = serde_json::to_string(&result_value).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string(&output.structured).unwrap_or_else(|_| "{}".into());
+            // Payload stays small: image pixels travel only in native MCP image blocks.
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            for (mime_type, data) in &output.images {
+                content.push(json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": mime_type
+                }));
+            }
             JsonRpcResponse::ok(
                 id,
                 json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": result_value,
+                    "content": content,
+                    "structuredContent": output.structured,
                     "isError": is_err
                 }),
             )

@@ -374,6 +374,7 @@ mod tests {
             truncated: false,
             timed_out: false,
             a11y_warming: false,
+            frame_thumb: None,
         };
         policy.redact_snapshot(&mut snap);
         assert_eq!(snap.elements[0].value.as_deref(), Some(PASSWORD_MASK));
