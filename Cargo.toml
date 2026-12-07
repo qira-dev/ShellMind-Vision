@@ -86,7 +86,7 @@ base64 = "0.22"
 # Archive extraction (ONNX Runtime bootstrap)
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Security, Utilities, CLI & Logging
 thiserror = "2.0"

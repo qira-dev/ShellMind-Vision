@@ -233,7 +233,7 @@ impl AppleVisionOcrEngine {
         }
         .ok_or_else(|| VisionError::Internal("CGDataProvider creation failed".into()))?;
         let color_space =
-            CGColorSpace::with_name(unsafe { Some(&objc2_core_graphics::kCGColorSpaceSRGB) })
+            CGColorSpace::with_name(unsafe { Some(objc2_core_graphics::kCGColorSpaceSRGB) })
                 .ok_or_else(|| VisionError::Internal("sRGB color space unavailable".into()))?;
         let cg_image = unsafe {
             CGImage::new(

@@ -55,8 +55,7 @@ pub(crate) fn cgimage_to_rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>)> {
             "SCK CGImage data provider produced no bytes".into(),
         ));
     };
-    let bpr = usize::try_from(CGImage::bytes_per_row(Some(image)))
-        .unwrap_or((width as usize).saturating_mul(4));
+    let bpr = CGImage::bytes_per_row(Some(image));
     let raw = data.byte_ptr();
     let total = usize::try_from(data.length()).unwrap_or(0);
 
@@ -135,10 +134,8 @@ pub fn capture_window_image(window_id: CGWindowID, scale: f64) -> Result<CFRetai
 
     // `SCWindow::frame` is in points; multiply by the backing scale for physical pixels.
     let frame = unsafe { target.frame() };
-    let width =
-        ((f64::from(frame.size.width).max(1.0) * scale.max(1.0)).round() as usize).clamp(1, 8192);
-    let height =
-        ((f64::from(frame.size.height).max(1.0) * scale.max(1.0)).round() as usize).clamp(1, 8192);
+    let width = ((frame.size.width.max(1.0) * scale.max(1.0)).round() as usize).clamp(1, 8192);
+    let height = ((frame.size.height.max(1.0) * scale.max(1.0)).round() as usize).clamp(1, 8192);
 
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &target)

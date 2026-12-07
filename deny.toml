@@ -4,7 +4,10 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # chrono is pulled transitively via schemars 0.8 (unmaintained notice, not a CVE; no safe upgrade yet).
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
@@ -28,6 +31,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

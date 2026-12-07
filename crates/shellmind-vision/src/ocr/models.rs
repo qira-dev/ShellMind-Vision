@@ -1636,7 +1636,10 @@ fn extract_runtime_dylib(archive: &[u8], spec: &OnnxRuntimeSpec, runtime_dir: &P
             let mut entry = zip
                 .by_index(index)
                 .map_err(|e| VisionError::Internal(format!("zip entry read failed: {e}")))?;
-            let name = entry.name().to_string();
+            let name = entry
+                .name()
+                .map_err(|e| VisionError::Internal(format!("zip entry name invalid: {e}")))?
+                .into_owned();
             if name.ends_with('/') {
                 continue;
             }
