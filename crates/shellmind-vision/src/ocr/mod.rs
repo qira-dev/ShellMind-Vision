@@ -205,6 +205,64 @@ impl OcrRouter {
     }
 }
 
+/// Canonicalizes decomposed Unicode sequences (Bengali/Devanagari nuktas, two-part Indic
+/// vowels, and common macOS NFD Latin accents) into composed NFC form before substring matching.
+fn canonicalize_for_match(raw: &str, case_sensitive: bool) -> String {
+    let base = if case_sensitive {
+        raw.to_string()
+    } else {
+        raw.to_lowercase()
+    };
+    let chars: Vec<char> = base.chars().collect();
+    let mut out = String::with_capacity(base.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if i + 1 < chars.len() {
+            let next = chars[i + 1];
+            let composed = match (ch, next) {
+                // Bengali nukta & two-part vowel signs
+                ('\u{09A1}', '\u{09BC}') => Some('\u{09DC}'), // ড + ় -> ড়
+                ('\u{09A2}', '\u{09BC}') => Some('\u{09DD}'), // ঢ + ় -> ঢ়
+                ('\u{09AF}', '\u{09BC}') => Some('\u{09DF}'), // য + ় -> য়
+                ('\u{09C7}', '\u{09BE}') => Some('\u{09CB}'), // ে + া -> ো
+                ('\u{09C7}', '\u{09D7}') => Some('\u{09CC}'), // ে + ৗ -> ৌ
+                // Devanagari common nukta compositions
+                ('\u{0915}', '\u{093C}') => Some('\u{0958}'),
+                ('\u{0916}', '\u{093C}') => Some('\u{0959}'),
+                ('\u{0917}', '\u{093C}') => Some('\u{095A}'),
+                ('\u{091C}', '\u{093C}') => Some('\u{095B}'),
+                ('\u{0921}', '\u{093C}') => Some('\u{095C}'),
+                ('\u{0922}', '\u{093C}') => Some('\u{095D}'),
+                ('\u{092B}', '\u{093C}') => Some('\u{095E}'),
+                ('\u{092F}', '\u{093C}') => Some('\u{095F}'),
+                // Common macOS NFD Latin combining acute / grave / diaeresis / tilde / cedilla
+                ('a', '\u{0301}') => Some('á'),
+                ('e', '\u{0301}') => Some('é'),
+                ('i', '\u{0301}') => Some('í'),
+                ('o', '\u{0301}') => Some('ó'),
+                ('u', '\u{0301}') => Some('ú'),
+                ('a', '\u{0300}') => Some('à'),
+                ('e', '\u{0300}') => Some('è'),
+                ('a', '\u{0308}') => Some('ä'),
+                ('o', '\u{0308}') => Some('ö'),
+                ('u', '\u{0308}') => Some('ü'),
+                ('n', '\u{0303}') => Some('ñ'),
+                ('c', '\u{0327}') => Some('ç'),
+                _ => None,
+            };
+            if let Some(c) = composed {
+                out.push(c);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 /// Searches OCR blocks & word lists for exact or multi-word substring matches, returning
 /// canonical `match_bbox` (union of matched word boxes) and `match_center`.
 pub fn find_text_in_blocks(
@@ -218,21 +276,11 @@ pub fn find_text_in_blocks(
     }
     let query_tokens: Vec<String> = trimmed
         .split_whitespace()
-        .map(|t| {
-            if case_sensitive {
-                t.to_string()
-            } else {
-                t.to_lowercase()
-            }
-        })
+        .map(|t| canonicalize_for_match(t, case_sensitive))
         .collect();
 
     let mut matches = Vec::new();
-    let needle_full = if case_sensitive {
-        trimmed.to_string()
-    } else {
-        trimmed.to_lowercase()
-    };
+    let needle_full = canonicalize_for_match(trimmed, case_sensitive);
     let needle_compact: String = needle_full.split_whitespace().collect();
 
     for block in blocks {
@@ -243,19 +291,11 @@ pub fn find_text_in_blocks(
                 for start in 0..=(block.words.len() - n) {
                     let slice = &block.words[start..start + n];
                     let is_match = if n == 1 {
-                        let hay = if case_sensitive {
-                            slice[0].text.clone()
-                        } else {
-                            slice[0].text.to_lowercase()
-                        };
+                        let hay = canonicalize_for_match(&slice[0].text, case_sensitive);
                         hay.contains(&query_tokens[0])
                     } else {
                         slice.iter().zip(&query_tokens).all(|(w, qt)| {
-                            let hay = if case_sensitive {
-                                w.text.clone()
-                            } else {
-                                w.text.to_lowercase()
-                            };
+                            let hay = canonicalize_for_match(&w.text, case_sensitive);
                             hay.contains(qt.as_str())
                         })
                     };
@@ -276,11 +316,9 @@ pub fn find_text_in_blocks(
                 let mut word_spans: Vec<(usize, usize, usize)> =
                     Vec::with_capacity(block.words.len());
                 for (idx, w) in block.words.iter().enumerate() {
-                    let norm_w: String = if case_sensitive {
-                        w.text.split_whitespace().collect()
-                    } else {
-                        w.text.to_lowercase().split_whitespace().collect()
-                    };
+                    let norm_w: String = canonicalize_for_match(&w.text, case_sensitive)
+                        .split_whitespace()
+                        .collect();
                     let start_b = concat.len();
                     concat.push_str(&norm_w);
                     let end_b = concat.len();
@@ -302,11 +340,7 @@ pub fn find_text_in_blocks(
             }
 
             if !matched_in_block {
-                let hay = if case_sensitive {
-                    block.text.clone()
-                } else {
-                    block.text.to_lowercase()
-                };
+                let hay = canonicalize_for_match(&block.text, case_sensitive);
                 let hay_compact: String = hay.split_whitespace().collect();
                 if hay.contains(&needle_full)
                     || (!needle_compact.is_empty() && hay_compact.contains(&needle_compact))

@@ -11,6 +11,7 @@ description = "Single-binary CLI and singleton daemon manager for ShellMind Visi
 [[bin]]
 name = "shellmind-vision"
 path = "src/main.rs"
+doc = false
 
 [lints]
 workspace = true

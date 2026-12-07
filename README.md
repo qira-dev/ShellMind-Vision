@@ -292,13 +292,18 @@ cargo build --release --locked -p shellmind-cli
 | :--- | :--- |
 | `shellmind-vision up` / `down` / `restart` | Manage the detached singleton daemon lifecycle (`127.0.0.1:39200`) with SHA-256 parity checks |
 | `shellmind-vision status` | Print live daemon health, PID, version, and binary parity |
+| `shellmind-vision pause` / `resume` | Emergency human kill-switch: immediately block or re-enable all mutating desktop tools |
 | `shellmind-vision logs [-n 100] [-f]` | Inspect or tail rolling daily daemon logs |
 | `shellmind-vision stdio [--in-process]` | Run concurrent MCP JSON-RPC over `stdio` (singleton proxy or direct in-process) |
 | `shellmind-vision serve` | Run the foreground HTTP/SSE MCP daemon (acquires exclusive OS lock) |
+| `shellmind-vision inspect <path>` | Directly inspect a local `.svg` or raster image file as structured JSON |
+| `shellmind-vision ocr [path]` | Run 3-tier OCR on a local image file or live desktop/window screenshot |
+| `shellmind-vision windows` / `observe` | Directly list desktop windows or observe compact `@eN` UI elements from CLI |
 | `shellmind-vision doctor` | Run live OS session, monitor, A11y, allowlist, ONNX, and Gate-0 OCR diagnostics |
-| `shellmind-vision engine status \| install` | Inspect or download optional Tier-2 ONNX PP-OCR neural models |
+| `shellmind-vision engine status \| install [--script <pack>]` | Inspect or 1-command bootstrap pinned `libonnxruntime` + multi-script PP-OCR models |
 | `shellmind-vision lang list \| active \| add <code>` | Manage Gate-0 124-language OCR models (`--catalog` lists all 124 languages) |
-| `shellmind-vision install-plugin --target <host>` | Non-destructively install MCP + Skills + Rules into Antigravity, Claude, Cursor, Windsurf, Zed, Codex |
+| `shellmind-vision install-plugin --target <host>` | Non-destructively install MCP + Skills + Rules into Antigravity, Claude, Cursor, Windsurf, Zed, Codex, VS Code, Cline, OpenCode, or `print-mcp` |
+| `shellmind-vision uninstall [--purge-cache]` | Stop daemon and cleanly remove only `shellmind-vision` entries from host configs (preserving comments & other servers) |
 | `shellmind-vision bench` | Run local Rust SVG, contour, SoM, and token-compaction micro-benchmarks |
 | `shellmind-vision completions <shell>` | Generate shell auto-completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 

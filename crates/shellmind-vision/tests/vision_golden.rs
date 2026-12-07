@@ -230,3 +230,148 @@ fn tri_layer_fusion_and_som_overlay_work_end_to_end() {
     let som_png = render_som_overlay_png(&canvas, &fused, &tf).unwrap();
     assert!(som_png.starts_with(&[0x89, b'P', b'N', b'G']));
 }
+
+#[test]
+fn golden_bengali_nfc_nfd_and_rtl_arabic_find_text_matches() {
+    // Bengali NFD (`ড` U+09A1 + nukta U+09BC) vs NFC (`ড়` U+09DC) must match deterministically.
+    let decomposed_bn = "বা\u{09A1}\u{09BC}ি";
+    let composed_bn = "বা\u{09DC}ি";
+    let arabic_rtl = "حفظ التغييرات";
+
+    let blocks = vec![
+        OcrBlock {
+            text: decomposed_bn.into(),
+            text_raw: decomposed_bn.into(),
+            confidence: 0.95,
+            logical_bbox: LogicalRect::new(40.0, 50.0, 120.0, 28.0),
+            image_bbox: PhysicalRect::new(40, 50, 120, 28),
+            words: vec![OcrWord {
+                text: decomposed_bn.into(),
+                text_raw: decomposed_bn.into(),
+                confidence: 0.95,
+                logical_bbox: LogicalRect::new(40.0, 50.0, 120.0, 28.0),
+                image_bbox: PhysicalRect::new(40, 50, 120, 28),
+            }],
+        },
+        OcrBlock {
+            text: arabic_rtl.into(),
+            text_raw: arabic_rtl.into(),
+            confidence: 0.94,
+            logical_bbox: LogicalRect::new(200.0, 50.0, 160.0, 28.0),
+            image_bbox: PhysicalRect::new(200, 50, 160, 28),
+            words: vec![
+                OcrWord {
+                    text: "حفظ".into(),
+                    text_raw: "حفظ".into(),
+                    confidence: 0.94,
+                    logical_bbox: LogicalRect::new(290.0, 50.0, 70.0, 28.0),
+                    image_bbox: PhysicalRect::new(290, 50, 70, 28),
+                },
+                OcrWord {
+                    text: "التغييرات".into(),
+                    text_raw: "التغييرات".into(),
+                    confidence: 0.94,
+                    logical_bbox: LogicalRect::new(200.0, 50.0, 85.0, 28.0),
+                    image_bbox: PhysicalRect::new(200, 50, 85, 28),
+                },
+            ],
+        },
+    ];
+
+    let ben_hits = find_text_in_blocks(&blocks, composed_bn, false);
+    assert_eq!(ben_hits.len(), 1);
+    assert!((ben_hits[0].match_center.x - 100.0).abs() < 1e-6);
+
+    let ar_hits = find_text_in_blocks(&blocks, arabic_rtl, false);
+    assert_eq!(ar_hits.len(), 1);
+    assert!((ar_hits[0].match_bbox.x - 200.0).abs() < 1e-6);
+    assert!((ar_hits[0].match_bbox.width - 160.0).abs() < 1e-6);
+}
+
+#[test]
+fn golden_dark_mode_preprocess_and_svg_anchor_plus_dag_dos_shield() {
+    use std::fmt::Write;
+    // Dark-mode UI crop (200x80 dark background with light text bar) -> inverted + 2x upscaled.
+    let mut dark = RgbaImage::from_pixel(200, 80, Rgba([18, 20, 26, 255]));
+    for y in 28..44 {
+        for x in 24..160 {
+            dark.put_pixel(x, y, Rgba([235, 240, 250, 255]));
+        }
+    }
+    let prep = shellmind_vision::preprocess_for_tesseract(&dark);
+    assert!(prep.inverted, "dark-mode crop must invert polarity");
+    assert!(
+        (prep.scale_factor - 2.0).abs() < 1e-6,
+        "small crop must upscale 2x"
+    );
+    assert_eq!(prep.gray.dimensions(), (400, 160));
+
+    // SVG text-anchor="middle" + inline style font-size.
+    let anchored_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100" viewBox="0 0 400 100">
+        <text id="mid" x="200" y="50" style="font-size: 20px; text-anchor: middle">Hello</text>
+    </svg>"#;
+    let parsed = inspect_svg_str(anchored_svg, false).unwrap();
+    assert_eq!(parsed.texts.len(), 1);
+    assert!(parsed.texts[0].user_bbox.x < 200.0);
+    assert!(parsed.texts[0].user_bbox.right() > 200.0);
+
+    // Billion-laughs <use> DAG bomb must fail closed with PayloadTooLarge.
+    let mut bomb = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg"><defs>"#);
+    bomb.push_str(r#"<g id="g0"><rect x="0" y="0" width="1" height="1"/></g>"#);
+    for level in 1..=8 {
+        let _ = write!(bomb, r#"<g id="g{level}">"#);
+        for _ in 0..10 {
+            let _ = write!(bomb, r##"<use href="#g{}"/>"##, level - 1);
+        }
+        bomb.push_str("</g>");
+    }
+    bomb.push_str(r##"</defs><use href="#g8"/></svg>"##);
+    let err = inspect_svg_str(&bomb, true).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PayloadTooLarge);
+}
+
+#[test]
+fn golden_tri_layer_fusion_survives_full_window_root_container() {
+    let tf = CaptureTransform::identity(1280, 720);
+    let a11y_root = A11yNode {
+        uid: "win-root".into(),
+        role: A11yRole::Window,
+        name: "Full Window".into(),
+        value: None,
+        description: None,
+        states: A11yState {
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        bounds: Some(LogicalRect::new(0.0, 0.0, 1280.0, 720.0)),
+        native_handle: None,
+        children: vec![],
+    };
+    let ocr = vec![OcrBlock {
+        text: "Canvas Action".into(),
+        text_raw: "Canvas Action".into(),
+        confidence: 0.97,
+        logical_bbox: LogicalRect::new(100.0, 100.0, 140.0, 32.0),
+        image_bbox: PhysicalRect::new(100, 100, 140, 32),
+        words: vec![],
+    }];
+    let visuals = vec![shellmind_core::VisualBox {
+        label: "icon_1".into(),
+        confidence: 0.9,
+        logical_bbox: LogicalRect::new(400.0, 200.0, 48.0, 48.0),
+        image_bbox: PhysicalRect::new(400, 200, 48, 48),
+    }];
+
+    let fused = fuse_tri_layer(&a11y_root, &ocr, &visuals, &tf, &SafetyPolicy::default());
+    assert!(
+        fused
+            .iter()
+            .any(|e| e.source == ElementSource::Ocr && e.name == "Canvas Action"),
+        "root Window bbox must never swallow OCR elements"
+    );
+    assert!(
+        fused.iter().any(|e| e.source == ElementSource::VisualIcon),
+        "root Window bbox must never swallow VisualIcon elements"
+    );
+}

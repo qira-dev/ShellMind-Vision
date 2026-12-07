@@ -61,10 +61,52 @@ jobs:
       - name: Locked Workspace Tests
         run: cargo test --workspace --locked
 
-      - name: Offline MCP Protocol & CLI Completions Gate (Ubuntu)
+      - name: Rustdoc Strict Gate (Ubuntu)
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Offline MCP Protocol, Direct CLI & Completions Gate (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}\n' \
             | cargo run --locked -p shellmind-cli -- --mock stdio --in-process \
             | grep -q '"shellmind-vision"'
+          cargo run --locked -p shellmind-cli -- --mock windows | grep -q '"ok": true'
+          cargo run --locked -p shellmind-cli -- inspect assets/logo.svg --include-shapes | grep -q '"ok": true'
           cargo run --locked -p shellmind-cli -- completions bash | grep -q 'shellmind-vision'
+
+      - name: Real Xvfb Live-GUI E2E Gate (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb python3-tk >/dev/null
+          xvfb-run -a bash -lc '
+            python3 -c "import tkinter as tk; r = tk.Tk(); r.title(\"ShellMind E2E Window\"); tk.Button(r, text=\"Deploy\").pack(); r.geometry(\"400x200+40+40\"); r.after(8000, r.destroy); r.mainloop()" &
+            GUI_PID=$!
+            sleep 1.2
+            ./target/debug/shellmind-vision windows | grep -q "ShellMind E2E Window"
+            kill $GUI_PID 2>/dev/null || true
+          '
+
+  supply-chain:
+    name: Supply-Chain Security (cargo-deny & cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install cargo-deny & cargo-audit
+        run: |
+          cargo install --locked cargo-deny cargo-audit
+
+      - name: Enforce deny.toml license & crate-source policy
+        run: cargo deny check
+
+      - name: Audit Cargo.lock against RustSec Advisory Database
+        run: cargo audit

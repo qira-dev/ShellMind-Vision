@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Deterministic Vision, SVG engine (roxmltree+kurbo), Script-Aware Hybrid OCR, Set-of-Mark & Tri-Layer Fusion"
 
 [lints]

@@ -18,6 +18,9 @@ rust-version = "1.92"
 license = "Apache-2.0"
 authors = ["ShellMind Contributors"]
 repository = "https://github.com/qira-dev/ShellMind-Vision"
+documentation = "https://github.com/qira-dev/ShellMind-Vision/tree/main/docs"
+keywords = ["mcp", "ocr", "accessibility", "gui-automation", "svg"]
+categories = ["computer-vision", "accessibility", "command-line-utilities", "gui"]
 
 [workspace.lints.rust]
 unsafe_code = "warn"

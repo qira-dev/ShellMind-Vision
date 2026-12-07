@@ -33,9 +33,13 @@ concurrency:
 
 jobs:
   latency-and-footprint-gate:
-    name: Footprint, Vision Microbench & MCP Latency Gate
-    runs-on: ubuntu-latest
+    name: Footprint, Vision Microbench & MCP Latency Gate (${{ matrix.os }})
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -43,19 +47,42 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Validate benchmark runner syntax
+      - name: Validate benchmark runner syntax (Unix)
+        if: runner.os != 'Windows'
         run: bash -n scripts/run_benchmarks.sh
 
       - name: Build optimized release binary
         run: cargo build --release --locked -p shellmind-cli
 
-      - name: Execute automated footprint, vision & MCP latency suite
+      - name: Execute automated footprint, vision & MCP latency suite (Linux/macOS)
+        if: runner.os != 'Windows'
         run: bash scripts/run_benchmarks.sh
+
+      - name: Execute binary size & microbench SLO gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target\release\shellmind-vision.exe"
+          $size = (Get-Item $bin).Length
+          Write-Host "Windows release binary size: $size bytes"
+          if ($size -gt 20971520) {
+            Write-Error "Binary size $size bytes exceeds 20 MiB SLO!"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path target\benchmarks | Out-Null
+          $json = & $bin --mock bench
+          $json | Out-File -Encoding utf8 target\benchmarks\benchmark-metrics.json
+          $parsed = $json | ConvertFrom-Json
+          if (-not $parsed.ok) {
+            Write-Error "Windows bench returned ok=false"
+            exit 1
+          }
+          "# Windows Benchmark Telemetry`n- Binary bytes: $size`n- SVG 1000-el ms: $($parsed.svg_1000_elements.elapsed_ms)" | Out-File -Encoding utf8 target\benchmarks\benchmark-report.md
 
       - name: Upload benchmark scorecard & JSON telemetry
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: smv-benchmark-telemetry-${{ github.sha }}
+          name: smv-benchmark-telemetry-${{ matrix.os }}-${{ github.sha }}
           path: |
             target/benchmarks/benchmark-report.md
             target/benchmarks/benchmark-metrics.json

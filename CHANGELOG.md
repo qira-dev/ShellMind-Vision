@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [Unreleased] — World-Class `v2.1.0` / `v2.2.0` Execution (Phases 1–6 Complete)
+
+### Added
+- **Desktop Chaos Resilience & Concurrency Safety (Phase 1):** Global async `input_mutex` serializing mutating hardware input while keeping reads 100% concurrent; Electron/Chromium cold-start A11y adaptive retry + `a11y_warming` metadata; Linux `RwLock<LinuxSession>` hot-rediscovery on compositor/IPC disconnect; Wayland lossless Unicode `type_text` (`NotifyKeyboardKeysym` + atomic clipboard save/paste/restore); 5-minute idle Wayland `RemoteDesktop` Portal session auto-reap; `WINDOW_OCCLUDED` + opt-in `auto_focus`; and adaptive dark-mode polarity inversion + `2x` small-crop upscaling for Tesseract OCR.
+- **MCP `2025-11-25` Leadership & Agent Ergonomics (Phase 2):** Exact MCP tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 32 tools; native MCP `{ "type": "image" }` content blocks for `screenshot`, `observe_ui(include_som_image: true)`, and clipboard images; interactive-first smart element pruning + semantic YAML grouping; window-relative `click`/`drag`/`scroll` + `dry_run: true` simulation mode; `160×90` grid pixel-diff regions in `get_ui_diff`, bounded `auto_scroll` in `wait_for`, and clipboard image OCR (`run_ocr: true`).
+- **Human-in-the-Loop Safety & Audit Trail (Phase 3):** Emergency `shellmind-vision pause` / `resume` kill-switch; sliding-window input rate limiter (`max_actions_per_sec`, `max_batch_steps`); protected OS desktop-shell `close_window` guard & `blocked_key_chords`; daily-rotating `0600` password-redacted `audit-YYYY-MM-DD.jsonl`; and 3-OS concealed password-manager clipboard marker detection.
+- **High-Throughput Capture, OCR & 1-Command ONNX UX (Phase 4):** macOS `ScreenCaptureKit` primary capture + multi-monitor `FullDesktop` + zero-PNG `CGImage` Apple Vision OCR; Linux `tokio::join!` parallel AT-SPI2 property fetching + fast RAM PNG encoding; 1-command `engine install` pinned `libonnxruntime` auto-bootstrap + curated multi-script PP-OCR packs; SVG `text-anchor` + inline `style` + nested `viewBox` support.
+- **Streaming Cancellation/Progress, Universal IDE Targets & Direct CLI (Phase 5):** Per-request `notifications/cancelled` + `notifications/progress`; universal IDE installer targets (`vscode`, `cline`, `opencode`, `print-mcp`) + non-destructive `shellmind-vision uninstall`; direct CLI subcommands (`inspect`, `ocr`, `windows`, `observe`) with lazy binary SHA-256 hashing.
+- **Supply-Chain CI, 3-OS Benchmarks & Real Xvfb E2E Harness (Phase 6):** `cargo-deny` + `cargo-audit` CI job, CycloneDX SBOM release artifact, 3-OS `benchmarks.yml` matrix, real Xvfb live-GUI E2E CI step, expanded multilingual/dark-mode/SVG-DoS golden tests, secret-gated macOS notarization hook, and `crates.io`-ready public crate metadata.
+
+---
+
 ## [2.0.1] - 2026-12-07
 
 ### Security & Integrity
