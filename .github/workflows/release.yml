@@ -52,9 +52,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cargo install --locked cargo-cyclonedx
-          cargo cyclonedx --format json --top-level --override-filename "shellmind-vision-${GITHUB_REF_NAME}.cdx"
+          cargo cyclonedx --format json --top-level --manifest-path crates/shellmind-cli/Cargo.toml --override-filename "shellmind-vision-${GITHUB_REF_NAME}.cdx"
           mkdir -p target/sbom
-          mv "shellmind-vision-${GITHUB_REF_NAME}.cdx.json" target/sbom/
+          SBOM_SRC="$(find . -maxdepth 3 -name "shellmind-vision-${GITHUB_REF_NAME}.cdx.json" -print -quit)"
+          if [ -z "$SBOM_SRC" ]; then
+            echo "CycloneDX SBOM not generated!" >&2
+            exit 1
+          fi
+          mv "$SBOM_SRC" "target/sbom/shellmind-vision-${GITHUB_REF_NAME}.cdx.json"
 
       - name: Upload permanent release benchmark scorecard & SBOM
         if: startsWith(github.ref, 'refs/tags/v')
