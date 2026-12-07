@@ -12,6 +12,7 @@ description = "Deterministic Vision, SVG engine (roxmltree+kurbo), Script-Aware 
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 fs2.workspace = true
 image.workspace = true
 kurbo.workspace = true
@@ -20,6 +21,8 @@ ort.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 roxmltree.workspace = true
+tar.workspace = true
+zip.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

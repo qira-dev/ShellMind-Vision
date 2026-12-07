@@ -216,12 +216,22 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
                 &CGPoint::new(win.bounds.x, win.bounds.y),
                 &CGSize::new(win.bounds.width, win.bounds.height),
             );
+            // Use the containing display's backing scale so ScreenCaptureKit captures the
+            // window at native Retina resolution rather than at 1x point resolution.
+            let retina_scale = list_monitors()
+                .ok()
+                .and_then(|mons| {
+                    mons.into_iter()
+                        .find(|m| m.logical_bounds.contains_point(win.bounds.center()))
+                        .map(|m| m.dpi_scale)
+                })
+                .unwrap_or(1.0);
             (
                 rect,
                 kCGWindowListOptionIncludingWindow,
                 wid,
                 win.bounds,
-                1.0,
+                retina_scale,
             )
         }
         CaptureTarget::Monitor { monitor_id } => {
@@ -295,6 +305,46 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
             )
         }
     };
+
+    // ScreenCaptureKit (macOS 14+) is the primary capture path: on-screen windows appear
+    // even when fully overlapped, and per-display capture avoids cross-display artifacts.
+    // CGDisplay::screenshot remains the < macOS 14 fallback and the error-recovery path.
+    let sck_image = if crate::screencapturekit::sck_available() {
+        match target {
+            CaptureTarget::Window { .. } => {
+                crate::screencapturekit::capture_window_image(target_wid, dpi_scale.max(1.0))
+                    .map(|image| crate::screencapturekit::cgimage_to_rgba(&image))
+                    .ok()
+            }
+            // Monitor / FullDesktop / Region keep the CGDisplay path: monitor ids are
+            // logical-index based (no CGDirectDisplayID in MonitorInfo), and FullDesktop
+            // composites the cross-display union through CGDisplay::screenshot directly.
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(Ok((w_px, h_px, rgba))) = sck_image {
+        let sha256 = sha256_hex(&rgba);
+        let effective_dpi_scale = if logical_region.width > 0.0 && logical_region.height > 0.0 {
+            let sx = f64::from(w_px) / logical_region.width;
+            let sy = f64::from(h_px) / logical_region.height;
+            f64::midpoint(sx, sy).max(1.0)
+        } else {
+            dpi_scale
+        };
+        let transform =
+            CaptureTransform::from_region(logical_region, w_px, h_px, effective_dpi_scale)?;
+        return Ok(CapturedFrame {
+            width: w_px,
+            height: h_px,
+            rgba,
+            transform,
+            captured_at: Utc::now(),
+            sha256,
+        });
+    }
 
     let image = CGDisplay::screenshot(
         cg_rect,

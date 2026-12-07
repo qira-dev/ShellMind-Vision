@@ -277,6 +277,39 @@ pub fn key_name_to_cg_keycode(key: &str) -> Option<u16> {
     Some(code)
 }
 
+/// Computes the bounding union of all active display logical bounds. Handles negative
+/// secondary display origins (left-of-primary monitors) exactly like the FullDesktop
+/// capture path, returning `None` when the display list is empty.
+pub fn union_display_bounds(
+    displays: &[(f64, f64, f64, f64)],
+) -> Option<shellmind_core::LogicalRect> {
+    use shellmind_core::LogicalRect;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y, w, h) in displays {
+        if !w.is_finite() || !h.is_finite() || *w <= 0.0 || *h <= 0.0 {
+            continue;
+        }
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max(*x + *w);
+        max_y = max_y.max(*y + *h);
+    }
+    (displays
+        .iter()
+        .any(|(_, _, w, h)| *w > 0.0 && *h > 0.0 && min_x.is_finite()))
+    .then(|| {
+        LogicalRect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(1.0),
+            (max_y - min_y).max(1.0),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +384,31 @@ mod tests {
         assert_eq!(map_iso_to_apple_vision_locale("eng"), "en-US");
         assert_eq!(map_iso_to_apple_vision_locale("chi_sim"), "zh-Hans");
         assert_eq!(map_iso_to_apple_vision_locale("fr-CA"), "fr-CA");
+    }
+
+    #[test]
+    fn macos_multimonitor_union_bounds_handles_negative_secondary_display() {
+        use shellmind_core::LogicalRect;
+
+        // Left-of-primary 4K at negative origin + primary 1080p.
+        let displays = [
+            (-1600.0, 0.0, 1600.0, 2880.0_f64), // secondary (negative x)
+            (0.0, 0.0, 1920.0, 1080.0),         // primary
+        ];
+        let union = union_display_bounds(&displays).expect("union over 2 displays");
+        assert_eq!(union, LogicalRect::new(-1600.0, 0.0, 3520.0, 2880.0));
+
+        // Left + above secondary (negative y) still unions correctly.
+        let displays = [(0.0, -1440.0, 2560.0, 1440.0), (0.0, 0.0, 1920.0, 1080.0)];
+        let union = union_display_bounds(&displays).unwrap();
+        assert_eq!(union, LogicalRect::new(0.0, -1440.0, 2560.0, 2520.0));
+
+        // Malformed entries are skipped; an all-malformed list yields None.
+        assert_eq!(
+            union_display_bounds(&[(0.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 0.0, 0.0)]),
+            Some(LogicalRect::new(0.0, 0.0, 1920.0, 1080.0))
+        );
+        assert_eq!(union_display_bounds(&[]), None);
+        assert_eq!(union_display_bounds(&[(0.0, 0.0, -5.0, 100.0)]), None);
     }
 }

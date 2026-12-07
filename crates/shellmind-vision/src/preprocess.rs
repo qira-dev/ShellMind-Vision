@@ -1,7 +1,9 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use image::ImageEncoder;
 use image::Limits;
+use image::codecs::png::{CompressionType, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, ImageFormat as ImgFmt, ImageReader, Luma, RgbaImage};
 use shellmind_core::policy::{MAX_IMAGE_BYTES, read_regular_file_bounded};
@@ -77,25 +79,44 @@ pub fn frame_to_rgba(frame: &CapturedFrame) -> Result<RgbaImage> {
 }
 
 /// Encodes an `RgbaImage` directly in RAM to PNG, JPEG, or WebP bytes.
+///
+/// PNG uses the fast profile (`CompressionType::Fast` + `FilterType::Sub`), which encodes
+/// 4K frames 3-4x faster than the default high-compression profile while remaining fully
+/// lossless and decoder-compatible.
 pub fn encode_rgba(img: &RgbaImage, format: ImageFormat) -> Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    let dyn_img = DynamicImage::ImageRgba8(img.clone());
-    let target_fmt = match format {
-        ImageFormat::Png => ImgFmt::Png,
-        ImageFormat::Jpeg => ImgFmt::Jpeg,
-        ImageFormat::Webp => ImgFmt::WebP,
-    };
-    if target_fmt == ImgFmt::Jpeg {
-        dyn_img
-            .to_rgb8()
-            .write_to(&mut buf, target_fmt)
-            .map_err(|e| VisionError::Internal(format!("JPEG encode failed: {e}")))?;
-    } else {
-        dyn_img
-            .write_to(&mut buf, target_fmt)
-            .map_err(|e| VisionError::Internal(format!("image encode failed: {e}")))?;
+    match format {
+        ImageFormat::Png => {
+            let mut buf = Cursor::new(Vec::new());
+            PngEncoder::new_with_quality(
+                &mut buf,
+                CompressionType::Fast,
+                image::codecs::png::FilterType::Sub,
+            )
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| VisionError::Internal(format!("PNG encode failed: {e}")))?;
+            Ok(buf.into_inner())
+        }
+        ImageFormat::Jpeg => {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img.clone())
+                .to_rgb8()
+                .write_to(&mut buf, ImgFmt::Jpeg)
+                .map_err(|e| VisionError::Internal(format!("JPEG encode failed: {e}")))?;
+            Ok(buf.into_inner())
+        }
+        ImageFormat::Webp => {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img.clone())
+                .write_to(&mut buf, ImgFmt::WebP)
+                .map_err(|e| VisionError::Internal(format!("WebP encode failed: {e}")))?;
+            Ok(buf.into_inner())
+        }
     }
-    Ok(buf.into_inner())
 }
 
 /// Computes a Rec.709 luminance + saturation-preserving contrast map so colored text on
@@ -296,5 +317,37 @@ mod tests {
         assert!(!light_prep.inverted);
         assert_eq!(light_prep.scale_factor, 1.0);
         assert_eq!(light_prep.gray.dimensions(), (800, 600));
+    }
+
+    #[test]
+    fn fast_png_encode_roundtrips_4k_frame_under_slo() {
+        use std::time::Instant;
+
+        // 3840x2160 UI-like frame: flat fills, gradient bands, and one high-frequency
+        // text row (the expensive case for PNG filtering).
+        let mut img = RgbaImage::new(3840, 2160);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let px_val = if (1000..=1100).contains(&y) {
+                let v = ((x * 7) ^ (y * 13)) as u8;
+                Rgba([v, v.wrapping_add(40), 255 - v, 255])
+            } else if y < 1080 {
+                Rgba([24 + (y / 24) as u8, 90, 160, 255])
+            } else {
+                Rgba([240, 242, 245, 255])
+            };
+            *px = px_val;
+        }
+        let start = Instant::now();
+        let encoded = encode_rgba(&img, ImageFormat::Png).unwrap();
+        let elapsed = start.elapsed();
+        // Lossless integrity: decode must reproduce exact dimensions.
+        let decoded = decode_image_bytes(&encoded).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3840, 2160));
+        // Fast profile SLO: under 1s optimized, 5s in debug builds (CI runs `cargo test`).
+        let slo = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
+        assert!(
+            elapsed.as_secs_f64() < slo,
+            "fast PNG 4K encode took {elapsed:?} (SLO < {slo}s)"
+        );
     }
 }

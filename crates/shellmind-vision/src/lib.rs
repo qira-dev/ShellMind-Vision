@@ -14,9 +14,11 @@ pub use fusion::{
 };
 pub use ocr::models::{
     LanguageModelSpec, LanguageStatus, MAX_AUTO_ACTIVE_LANGUAGES, MIN_TRAINEDDATA_BYTES,
-    allowlisted_languages, compute_auto_language_combo, ensure_languages,
-    ensure_languages_with_state, install_onnx_ppocr_models, list_installed_languages,
-    onnx_engine_status, parse_language_tokens, resolve_effective_languages,
+    OCR_SCRIPT_PACKS, OcrScriptPack, OnnxRuntimeSpec, allowlisted_languages,
+    compute_auto_language_combo, ensure_languages, ensure_languages_with_state,
+    install_onnx_ppocr_models, install_onnx_runtime, install_script_pack, list_installed_languages,
+    onnx_engine_status, onnx_runtime_spec, parse_language_tokens, pinned_script_packs,
+    resolve_effective_languages, select_script_pack,
 };
 pub use ocr::tesseract::probe_tesseract_binary;
 pub use ocr::{

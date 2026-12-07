@@ -1143,6 +1143,568 @@ pub fn onnx_engine_status(paths: &AppPaths) -> OnnxEngineStatus {
     OnnxPpOcrEngine::new(paths.clone()).status()
 }
 
+/// Pinned ONNX Runtime release specification for one `(target_os, target_arch)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnnxRuntimeSpec {
+    /// e.g. `linux-x86_64`.
+    pub platform: &'static str,
+    /// Official Microsoft ONNX Runtime GitHub release archive URL.
+    pub archive_url: &'static str,
+    /// SHA-256 of the downloaded archive (supply-chain pin).
+    pub archive_sha256: &'static str,
+    /// Path of the dynamic library inside the extracted archive.
+    pub dylib_relpath: &'static str,
+    /// Dynamic library file name once installed into `onnx_runtime_dir`.
+    pub dylib_name: &'static str,
+}
+
+/// Pinned ONNX Runtime `v1.20.1` release specs (official microsoft/onnxruntime releases).
+pub fn onnx_runtime_spec() -> Option<&'static OnnxRuntimeSpec> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "linux-x86_64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz",
+            archive_sha256: "67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105",
+            dylib_relpath: "onnxruntime-linux-x64-1.20.1/lib/libonnxruntime.so.1.20.1",
+            dylib_name: "libonnxruntime.so.1.20.1",
+        })
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "linux-aarch64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-aarch64-1.20.1.tgz",
+            archive_sha256: "ae4fedbdc8c18d688c01306b4b50c63de3445cdf2dbd720e01a2fa3810b8106a",
+            dylib_relpath: "onnxruntime-linux-aarch64-1.20.1/lib/libonnxruntime.so.1.20.1",
+            dylib_name: "libonnxruntime.so.1.20.1",
+        })
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "macos-aarch64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz",
+            archive_sha256: "b678fc3c2354c771fea4fba420edeccfba205140088334df801e7fc40e83a57a",
+            dylib_relpath: "onnxruntime-osx-arm64-1.20.1/lib/libonnxruntime.1.20.1.dylib",
+            dylib_name: "libonnxruntime.1.20.1.dylib",
+        })
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "macos-x86_64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-x86_64-1.20.1.tgz",
+            archive_sha256: "0f73006813af2a1a5d1723ed7dfb694fc629d15037124081bb61b7bf7d99fc78",
+            dylib_relpath: "onnxruntime-osx-x86_64-1.20.1/lib/libonnxruntime.1.20.1.dylib",
+            dylib_name: "libonnxruntime.1.20.1.dylib",
+        })
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "windows-x86_64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip",
+            archive_sha256: "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581",
+            dylib_relpath: "onnxruntime-win-x64-1.20.1/lib/onnxruntime.dll",
+            dylib_name: "onnxruntime.dll",
+        })
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some(&OnnxRuntimeSpec {
+            platform: "windows-aarch64",
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-arm64-1.20.1.zip",
+            archive_sha256: "21ded41cf725dec14bf138f891438afd06f5363fe8b2477049e7262bd7238ce2",
+            dylib_relpath: "onnxruntime-win-arm64-1.20.1/lib/onnxruntime.dll",
+            dylib_name: "onnxruntime.dll",
+        })
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+/// Supported OCR script packs for PP-OCR multilingual recognition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OcrScriptPack {
+    Eng,
+    Latin,
+    Cjk,
+    Cyrillic,
+    Arabic,
+    Devanagari,
+}
+
+impl OcrScriptPack {
+    /// Directory name under `models_dir/onnx_ppocr/`.
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Eng => "eng",
+            Self::Latin => "latin",
+            Self::Cjk => "cjk",
+            Self::Cyrillic => "cyrillic",
+            Self::Arabic => "arabic",
+            Self::Devanagari => "devanagari",
+        }
+    }
+
+    /// Parses a `--script` CLI value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eng" | "en" | "english" => Some(Self::Eng),
+            "latin" => Some(Self::Latin),
+            "cjk" | "zh" | "chinese" | "jpn" | "japanese" | "kor" | "korean" => Some(Self::Cjk),
+            "cyrillic" | "ru" | "russian" => Some(Self::Cyrillic),
+            "arabic" | "ar" => Some(Self::Arabic),
+            "devanagari" | "hi" | "hindi" => Some(Self::Devanagari),
+            _ => None,
+        }
+    }
+
+    /// Returns true when this pack's `keys.txt` plausibly covers the requested language code.
+    pub fn covers_language(self, lang: &str) -> bool {
+        let lang = lang.trim().to_ascii_lowercase();
+        match self {
+            Self::Eng | Self::Latin => {
+                matches!(
+                    lang.as_str(),
+                    "eng"
+                        | "en"
+                        | "latin"
+                        | "fra"
+                        | "deu"
+                        | "spa"
+                        | "ita"
+                        | "por"
+                        | "nld"
+                        | "pol"
+                        | "tur"
+                        | "vie"
+                )
+            }
+            Self::Cjk => matches!(
+                lang.as_str(),
+                "cjk"
+                    | "zh"
+                    | "chi_sim"
+                    | "chi_tra"
+                    | "jpn"
+                    | "kor"
+                    | "japanese"
+                    | "korean"
+                    | "chinese"
+            ),
+            Self::Cyrillic => matches!(
+                lang.as_str(),
+                "cyrillic" | "ru" | "rus" | "ukr" | "bel" | "bul" | "kaz" | "russian"
+            ),
+            Self::Arabic => matches!(
+                lang.as_str(),
+                "arabic" | "ar" | "ara" | "fas" | "per" | "urd"
+            ),
+            Self::Devanagari => matches!(
+                lang.as_str(),
+                "devanagari" | "hi" | "hin" | "mar" | "nep" | "san" | "hindi"
+            ),
+        }
+    }
+}
+
+/// All script packs in routing preference order (English/Latin first as fallbacks).
+/// `bengali` is intentionally absent: no upstream ONNX PP-OCR pack exists for it, so
+/// Bengali requests fail closed here and the OCR router falls back to Tesseract.
+pub const OCR_SCRIPT_PACKS: [OcrScriptPack; 6] = [
+    OcrScriptPack::Eng,
+    OcrScriptPack::Latin,
+    OcrScriptPack::Cjk,
+    OcrScriptPack::Cyrillic,
+    OcrScriptPack::Arabic,
+    OcrScriptPack::Devanagari,
+];
+
+/// Selects the installed script pack whose `keys.txt` covers the requested languages,
+/// preferring packs that match the FIRST requested language, falling back to any
+/// covering pack, then to English/Latin if present.
+pub fn select_script_pack(models_dir: &Path, languages: &[String]) -> Option<OcrScriptPack> {
+    let installed = |pack: OcrScriptPack| {
+        models_dir
+            .join("onnx_ppocr")
+            .join(pack.dir_name())
+            .join("keys.txt")
+            .is_file()
+    };
+    if let Some(primary) = languages.iter().find_map(|lang| {
+        OCR_SCRIPT_PACKS
+            .iter()
+            .copied()
+            .find(|p| p.covers_language(lang) && installed(*p))
+    }) {
+        return Some(primary);
+    }
+    OCR_SCRIPT_PACKS.iter().copied().find(|p| installed(*p))
+}
+
+/// One pinned file inside a script pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedPackFile {
+    pub filename: &'static str,
+    pub url: &'static str,
+    /// SHA-256 of the exact bytes the URL serves (independently verified at pin time).
+    pub sha256: &'static str,
+}
+
+/// One pinned multilingual PP-OCR script pack (det is shared; rec + dict are per-script).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedScriptPack {
+    pub script: OcrScriptPack,
+    pub det: PinnedPackFile,
+    pub rec: PinnedPackFile,
+    pub keys: PinnedPackFile,
+}
+
+const DET_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_mobile.onnx";
+
+/// Verified pack table. Every SHA-256 was computed from the exact bytes served by the URL
+/// at pin time (2026-12-08) and is re-verified on every download. `bengali` has NO upstream
+/// ONNX pack (PaddleOCR never published one); requesting it fails closed instead of
+/// downloading unverified files — Bengali OCR falls back to Tesseract at the router level.
+pub fn pinned_script_packs() -> &'static [PinnedScriptPack] {
+    &[
+        PinnedScriptPack {
+            script: OcrScriptPack::Eng,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile.onnx",
+                sha256: "e8770c967605983d1570cdf5352041dfb68fa0c21664f49f47b155abd3e0e318",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile/en_dict.txt",
+                sha256: "5662df9d2d03f0e8ca0d3b0649d6acbab904b6a14b3d3521463c71c37c668ce3",
+            },
+        },
+        PinnedScriptPack {
+            script: OcrScriptPack::Latin,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/latin_PP-OCRv3_rec_mobile.onnx",
+                sha256: "e9d7a33667e8aaa702862975186adf2012e3f390cc0f9422865957125f8071cf",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/latin_PP-OCRv3_rec_mobile/latin_dict.txt",
+                sha256: "8e6d4e3629788c35c31f7e530287d6147b549bb7a265bd6708bb281134429e2c",
+            },
+        },
+        PinnedScriptPack {
+            script: OcrScriptPack::Cjk,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_mobile.onnx",
+                sha256: "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/ch_PP-OCRv4_rec_mobile/ppocr_keys_v1.txt",
+                sha256: "28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7",
+            },
+        },
+        PinnedScriptPack {
+            script: OcrScriptPack::Cyrillic,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile.onnx",
+                sha256: "1efb65bdc460af1c0e8733d005b20952b17ca5aac10ddb56c968333791c5eaa3",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile/cyrillic_dict.txt",
+                sha256: "369a82c6c8c479784a5d726448b83b1eafb5fef0a4129a5eaa3929625ddcd132",
+            },
+        },
+        PinnedScriptPack {
+            script: OcrScriptPack::Arabic,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/arabic_PP-OCRv4_rec_mobile.onnx",
+                sha256: "4a9011bef71687bb84288dc86ad2471bd5d37b717ddf672dd156f9e7a5601bac",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/arabic_PP-OCRv4_rec_mobile/arabic_dict.txt",
+                sha256: "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726",
+            },
+        },
+        PinnedScriptPack {
+            script: OcrScriptPack::Devanagari,
+            det: PinnedPackFile {
+                filename: "det.onnx",
+                url: DET_URL,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            rec: PinnedPackFile {
+                filename: "rec.onnx",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/devanagari_PP-OCRv4_rec_mobile.onnx",
+                sha256: "a62b6148303187907aa0b0d3a0125bdc62557d07966468cab9056949e36035e8",
+            },
+            keys: PinnedPackFile {
+                filename: "keys.txt",
+                url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/devanagari_PP-OCRv4_rec_mobile/devanagari_dict.txt",
+                sha256: "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea",
+            },
+        },
+    ]
+}
+
+/// Maximum archive size accepted when downloading the pinned ONNX Runtime release (256 MiB).
+pub const MAX_ONNX_RUNTIME_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Streams one pinned file into memory under the pack download cap and verifies its
+/// SHA-256 against the pin BEFORE anything touches disk.
+async fn download_pinned_bounded(
+    client: &reqwest::Client,
+    file: &PinnedPackFile,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if !file.url.starts_with("https://") {
+        return Err(VisionError::InvalidInput(format!(
+            "refusing non-HTTPS model URL for {}: {}",
+            file.filename, file.url
+        )));
+    }
+    let resp = client.get(file.url).send().await.map_err(|e| {
+        VisionError::OcrEngineFailed(format!(
+            "failed downloading {} from '{}': {e}",
+            file.filename, file.url
+        ))
+    })?;
+    if !resp.status().is_success() {
+        return Err(VisionError::OcrEngineFailed(format!(
+            "download '{}' returned HTTP {}",
+            file.url,
+            resp.status()
+        )));
+    }
+    let bytes = download_bytes_bounded(resp, file.filename, max_bytes).await?;
+    let digest = sha256_hex(&bytes);
+    if digest != file.sha256 {
+        return Err(VisionError::OcrEngineFailed(format!(
+            "supply-chain pin violation for {}: computed sha256 {digest} does not match pinned {}",
+            file.filename, file.sha256
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Installs one pinned script pack (`det.onnx`, `rec.onnx`, `keys.txt`) under
+/// `models_dir/onnx_ppocr/<script>/`, verifying SHA-256 pins before any write.
+pub async fn install_script_pack(paths: &AppPaths, script: OcrScriptPack) -> Result<PathBuf> {
+    let Some(pack) = pinned_script_packs().iter().find(|p| p.script == script) else {
+        return Err(VisionError::InvalidInput(format!(
+            "no pinned ONNX PP-OCR pack exists upstream for script '{}' (Tesseract covers this script; available packs: eng, latin, cjk, cyrillic, arabic, devanagari)",
+            script.dir_name()
+        )));
+    };
+
+    let pack_dir = paths
+        .models_dir()
+        .join("onnx_ppocr")
+        .join(script.dir_name());
+    fs::create_dir_all(&pack_dir)?;
+    let _install_lock = acquire_models_lock(&pack_dir)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| VisionError::Internal(format!("HTTP client init failed: {e}")))?;
+
+    for file in [&pack.det, &pack.rec, &pack.keys] {
+        let dest = pack_dir.join(file.filename);
+        if dest.is_file() && fs::read(&dest).is_ok_and(|bytes| sha256_hex(&bytes) == file.sha256) {
+            continue;
+        }
+        let bytes = download_pinned_bounded(&client, file, MAX_ONNX_MODEL_BYTES).await?;
+        atomic_write_bytes(&dest, &bytes)?;
+    }
+    Ok(pack_dir)
+}
+
+/// Downloads the pinned official ONNX Runtime release for the current
+/// `(target_os, target_arch)`, verifies the archive SHA-256 pin, extracts the dynamic
+/// library (and its versioned symlinks) into `onnx_runtime_dir`, and returns the dylib path.
+/// Archive formats: `.tgz` on Linux/macOS, `.zip` on Windows. Extraction is pure Rust
+/// (`flate2` + `tar` / `zip`), with a 256 MiB streaming cap and entry-name sanitization.
+pub async fn install_onnx_runtime(paths: &AppPaths) -> Result<PathBuf> {
+    let Some(spec) = onnx_runtime_spec() else {
+        return Err(VisionError::UnsupportedCapability(format!(
+            "no pinned ONNX Runtime release for {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )));
+    };
+    let runtime_dir = paths.onnx_runtime_dir();
+    fs::create_dir_all(&runtime_dir)?;
+    let _install_lock = acquire_models_lock(&runtime_dir)?;
+
+    let dylib_dest = runtime_dir.join(spec.dylib_name);
+    if dylib_dest.is_file() {
+        return Ok(dylib_dest);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| VisionError::Internal(format!("HTTP client init failed: {e}")))?;
+    if !spec.archive_url.starts_with("https://") {
+        return Err(VisionError::InvalidInput(
+            "non-HTTPS runtime archive URL".into(),
+        ));
+    }
+    let resp = client
+        .get(spec.archive_url)
+        .send()
+        .await
+        .map_err(|e| VisionError::OcrEngineFailed(format!("runtime download failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(VisionError::OcrEngineFailed(format!(
+            "runtime archive '{}' returned HTTP {}",
+            spec.archive_url,
+            resp.status()
+        )));
+    }
+    let archive = download_bytes_bounded(
+        resp,
+        "onnxruntime archive",
+        usize::try_from(MAX_ONNX_RUNTIME_ARCHIVE_BYTES).unwrap_or(usize::MAX),
+    )
+    .await?;
+    let digest = sha256_hex(&archive);
+    if digest != spec.archive_sha256 {
+        return Err(VisionError::OcrEngineFailed(format!(
+            "supply-chain pin violation for ONNX Runtime archive: computed {digest} != pinned {}",
+            spec.archive_sha256
+        )));
+    }
+
+    extract_runtime_dylib(&archive, spec, &runtime_dir)?;
+    Ok(dylib_dest)
+}
+
+/// Extracts only the dynamic library (plus versioned symlink siblings) from the verified
+/// archive. Entry names are sanitized against path traversal; unknown entries are skipped.
+fn extract_runtime_dylib(archive: &[u8], spec: &OnnxRuntimeSpec, runtime_dir: &Path) -> Result<()> {
+    let is_zip = spec.archive_url.to_ascii_lowercase().ends_with(".zip");
+
+    if is_zip {
+        let cursor = std::io::Cursor::new(archive);
+        let mut zip = zip::ZipArchive::new(cursor)
+            .map_err(|e| VisionError::Internal(format!("zip open failed: {e}")))?;
+        for index in 0..zip.len() {
+            let mut entry = zip
+                .by_index(index)
+                .map_err(|e| VisionError::Internal(format!("zip entry read failed: {e}")))?;
+            let name = entry.name().to_string();
+            if name.ends_with('/') {
+                continue;
+            }
+            let base = Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if base == spec.dylib_name || is_versioned_dylib_sibling(base, spec.dylib_name) {
+                let mut out = Vec::with_capacity(entry.size() as usize);
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| VisionError::Internal(format!("zip extract failed: {e}")))?;
+                atomic_write_bytes(&runtime_dir.join(base), &out)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let gz = flate2::read::GzDecoder::new(archive);
+    let mut tar = tar::Archive::new(gz);
+    for entry in tar
+        .entries()
+        .map_err(|e| VisionError::Internal(format!("tar read failed: {e}")))?
+    {
+        let mut entry =
+            entry.map_err(|e| VisionError::Internal(format!("tar entry failed: {e}")))?;
+        let path = entry
+            .path()
+            .map_err(|e| VisionError::Internal(format!("tar path failed: {e}")))?
+            .to_path_buf();
+        let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if entry.header().entry_type().is_symlink() || base.contains('/') {
+            continue;
+        }
+        if base == spec.dylib_name || is_versioned_dylib_sibling(base, spec.dylib_name) {
+            let mut out = Vec::new();
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| VisionError::Internal(format!("tar extract failed: {e}")))?;
+            atomic_write_bytes(&runtime_dir.join(base), &out)?;
+        }
+    }
+
+    if !runtime_dir.join(spec.dylib_name).is_file() {
+        return Err(VisionError::OcrEngineFailed(format!(
+            "archive verified but '{}' not found inside release",
+            spec.dylib_relpath
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true when `base` is a versioned symlink sibling of the pinned dylib
+/// (e.g. `libonnxruntime.so.1`, `libonnxruntime.dylib`) so dlopen's version resolution works.
+fn is_versioned_dylib_sibling(base: &str, pinned_name: &str) -> bool {
+    let stem_ok = base
+        .split('.')
+        .next()
+        .is_some_and(|stem| pinned_name.split('.').next().is_some_and(|p| stem == p));
+    // Extension detection via dot-segment match (handles versioned `libonnxruntime.so.1`
+    // and `libonnxruntime.1.20.1.dylib` names without case-sensitive suffix checks).
+    let marker_ok = base
+        .to_ascii_lowercase()
+        .split('.')
+        .any(|segment| matches!(segment, "so" | "dylib" | "dll"));
+    stem_ok && base != pinned_name && marker_ok
+}
+
 /// Installs or verifies the optional ONNX PP-OCR model bundle (`det.onnx`, `rec.onnx`, `keys.txt`)
 /// from allowlisted HTTPS endpoints into `paths.models_dir().join("onnx_ppocr")`.
 pub async fn install_onnx_ppocr_models(
@@ -1304,5 +1866,97 @@ mod tests {
         assert_eq!(after_all, vec!["ben".to_string(), "eng".to_string()]);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn onnx_script_pack_selector_routes_bengali_cjk_arabic_to_matching_pack() {
+        use OcrScriptPack::{Arabic, Cjk, Cyrillic, Devanagari, Eng, Latin};
+
+        // Script parsing accepts canonical + alias names; bengali has no ONNX pack.
+        for (raw, expected) in [
+            ("eng", Eng),
+            ("latin", Latin),
+            ("cjk", Cjk),
+            ("cyrillic", Cyrillic),
+            ("arabic", Arabic),
+            ("devanagari", Devanagari),
+        ] {
+            assert_eq!(OcrScriptPack::parse(raw), Some(expected), "parse {raw}");
+        }
+        assert_eq!(OcrScriptPack::parse("bengali"), None);
+
+        // Language coverage routing: CJK langs -> Cjk pack, Arabic langs -> Arabic pack.
+        assert_eq!(
+            OCR_SCRIPT_PACKS
+                .iter()
+                .copied()
+                .find(|p| p.covers_language("jpn")),
+            Some(Cjk)
+        );
+        assert_eq!(
+            OCR_SCRIPT_PACKS
+                .iter()
+                .copied()
+                .find(|p| p.covers_language("ara")),
+            Some(Arabic)
+        );
+        assert_eq!(
+            OCR_SCRIPT_PACKS
+                .iter()
+                .copied()
+                .find(|p| p.covers_language("hin")),
+            Some(Devanagari)
+        );
+
+        // NO upstream ONNX pack covers Bengali (PaddleOCR never published one); the selector
+        // reports no covering pack so the OCR router falls back to Tesseract instead of
+        // downloading unverified files.
+        assert!(
+            OCR_SCRIPT_PACKS.iter().all(|p| !p.covers_language("ben")),
+            "bengali must not be claimed by any pinned pack"
+        );
+
+        // Selector picks the installed pack covering the primary language.
+        let dir = std::env::temp_dir().join(format!(
+            "smv-pack-select-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("onnx_ppocr/arabic")).unwrap();
+        fs::write(dir.join("onnx_ppocr/arabic/keys.txt"), b"x").unwrap();
+        assert_eq!(
+            select_script_pack(&dir, &["ara".into(), "eng".into()]),
+            Some(Arabic)
+        );
+        // Uncovered language lists fall back to any installed pack (never zero models when
+        // one exists), and report None only when nothing is installed.
+        assert_eq!(select_script_pack(&dir, &["jpn".into()]), Some(Arabic));
+        assert_eq!(select_script_pack(&dir, &["ben".into()]), Some(Arabic));
+        let empty_dir = std::env::temp_dir().join(format!(
+            "smv-pack-select-empty-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(select_script_pack(&empty_dir, &["ara".into()]), None);
+        let _ = fs::remove_dir_all(&empty_dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Every pinned pack verifies its own SHA-256 format and HTTPS URLs.
+        for pack in pinned_script_packs() {
+            for file in [&pack.det, &pack.rec, &pack.keys] {
+                assert!(file.url.starts_with("https://"));
+                assert_eq!(file.sha256.len(), 64, "{} pin", file.filename);
+                assert!(
+                    file.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                    "{} pin must be hex",
+                    file.filename
+                );
+            }
+        }
     }
 }

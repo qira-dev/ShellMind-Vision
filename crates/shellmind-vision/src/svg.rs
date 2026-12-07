@@ -119,6 +119,22 @@ pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspect
         }
     }
 
+    // Parse simple `.class { prop: val; ... }` rules from `<style>` elements for
+    // text-anchor / font-size resolution (bounded against hostile SVGs).
+    let style_rules: HashMap<String, Vec<(String, String)>> = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "style")
+        .map(|n| collect_node_text(n))
+        .map(|css| parse_css_class_rules(&css))
+        .fold(HashMap::new(), |mut acc, rules| {
+            for (class, declarations) in rules {
+                acc.entry(class)
+                    .or_insert_with(Vec::new)
+                    .extend(declarations);
+            }
+            acc
+        });
+
     let mut ctx = WalkContext {
         id_map: &id_map,
         viewport_mapper,
@@ -127,6 +143,7 @@ pub fn inspect_svg_str(svg_xml: &str, include_shapes: bool) -> Result<SvgInspect
         shapes: Vec::new(),
         total_elements: 0,
         active_use_ids: HashSet::new(),
+        style_rules,
     };
 
     let root_tf = root
@@ -167,6 +184,7 @@ struct WalkContext<'a, 'input> {
     shapes: Vec<SvgShapeItem>,
     total_elements: usize,
     active_use_ids: HashSet<String>,
+    style_rules: HashMap<String, Vec<(String, String)>>,
 }
 
 impl<'a, 'input> WalkContext<'a, 'input> {
@@ -353,10 +371,17 @@ impl<'a, 'input> WalkContext<'a, 'input> {
             .attribute("y")
             .and_then(parse_first_number)
             .unwrap_or(0.0);
-        let font_size = node
-            .attribute("font-size")
-            .and_then(parse_length)
+        let font_size = extract_style_prop(node, "font-size", &self.style_rules)
+            .and_then(|raw| parse_length(&raw))
             .unwrap_or(16.0);
+        // text-anchor inherits down the tree; resolve self first then ancestors.
+        let anchor = std::iter::once(node)
+            .chain(node.ancestors())
+            .find_map(|el| {
+                extract_style_prop(el, "text-anchor", &self.style_rules)
+                    .map(|raw| TextAnchor::from_str(&raw))
+            })
+            .unwrap_or(TextAnchor::Start);
 
         let mut cursor_x = base_x;
         let mut cursor_y = base_y;
@@ -371,7 +396,8 @@ impl<'a, 'input> WalkContext<'a, 'input> {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 let est_w = (trimmed.chars().count() as f64) * font_size * 0.6;
-                let rect = Rect::new(cursor_x, cursor_y - font_size, cursor_x + est_w, cursor_y);
+                let rect =
+                    Self::anchor_rect(anchor, cursor_x, cursor_y - font_size, est_w, font_size);
                 self.push_text(node.attribute("id"), trimmed, rect, tf);
             }
             return;
@@ -383,7 +409,7 @@ impl<'a, 'input> WalkContext<'a, 'input> {
                 if !txt.is_empty() {
                     let est_w = (txt.chars().count() as f64) * font_size * 0.6;
                     let rect =
-                        Rect::new(cursor_x, cursor_y - font_size, cursor_x + est_w, cursor_y);
+                        Self::anchor_rect(anchor, cursor_x, cursor_y - font_size, est_w, font_size);
                     self.push_text(node.attribute("id"), txt, rect, tf);
                     cursor_x += est_w;
                 }
@@ -402,15 +428,23 @@ impl<'a, 'input> WalkContext<'a, 'input> {
                     .attribute("dy")
                     .and_then(parse_first_number)
                     .unwrap_or(0.0);
-                let span_fs = child
-                    .attribute("font-size")
-                    .and_then(parse_length)
+                let span_fs = extract_style_prop(child, "font-size", &self.style_rules)
+                    .and_then(|raw| parse_length(&raw))
                     .unwrap_or(font_size);
+                // tspan may override the inherited text-anchor.
+                let span_anchor = extract_style_prop(child, "text-anchor", &self.style_rules)
+                    .map_or(anchor, |raw| TextAnchor::from_str(&raw));
                 let txt = collect_node_text(child);
                 let trimmed = txt.trim();
                 if !trimmed.is_empty() {
                     let est_w = (trimmed.chars().count() as f64) * span_fs * 0.6;
-                    let rect = Rect::new(cursor_x, cursor_y - span_fs, cursor_x + est_w, cursor_y);
+                    let rect = Self::anchor_rect(
+                        span_anchor,
+                        cursor_x,
+                        cursor_y - span_fs,
+                        est_w,
+                        span_fs,
+                    );
                     self.push_text(
                         child.attribute("id").or_else(|| node.attribute("id")),
                         trimmed,
@@ -421,6 +455,17 @@ impl<'a, 'input> WalkContext<'a, 'input> {
                 }
             }
         }
+    }
+
+    /// Applies `text-anchor` alignment to a locally computed text rectangle:
+    /// `middle` centers the estimated width on `cursor_x`, `end` right-aligns it.
+    fn anchor_rect(anchor: TextAnchor, cursor_x: f64, top: f64, est_w: f64, font: f64) -> Rect {
+        let x0 = match anchor {
+            TextAnchor::Start => cursor_x,
+            TextAnchor::Middle => cursor_x - est_w / 2.0,
+            TextAnchor::End => cursor_x - est_w,
+        };
+        Rect::new(x0, top, x0 + est_w, top + font)
     }
 
     fn push_text(&mut self, id: Option<&str>, text: &str, local_rect: Rect, tf: Affine) {
@@ -614,6 +659,109 @@ fn kurbo_to_logical(r: Rect) -> LogicalRect {
         return LogicalRect::new(0.0, 0.0, 0.0, 0.0);
     }
     LogicalRect::new(r.x0, r.y0, (r.x1 - r.x0).max(0.0), (r.y1 - r.y0).max(0.0))
+}
+
+/// Maximum `.class { ... }` rules parsed from `<style>` elements (DoS bound).
+const MAX_SVG_STYLE_RULES: usize = 256;
+/// Maximum characters of CSS text parsed from a single `<style>` element.
+const MAX_SVG_STYLE_BYTES: usize = 64 * 1024;
+
+/// SVG `text-anchor` alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextAnchor {
+    Start,
+    Middle,
+    End,
+}
+
+impl TextAnchor {
+    fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "middle" | "center" => Self::Middle,
+            "end" | "right" => Self::End,
+            _ => Self::Start,
+        }
+    }
+}
+
+/// Parses `style="key: val; key2: val2"` declarations into lowercase key/value pairs.
+fn parse_style_declarations(style_attr: &str) -> Vec<(String, String)> {
+    style_attr
+        .split(';')
+        .filter_map(|decl| decl.split_once(':'))
+        .map(|(key, val)| (key.trim().to_ascii_lowercase(), val.trim().to_string()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+/// Parses simple `.classname { key: val; ... }` rules out of `<style>` element text.
+/// Bounded by [`MAX_SVG_STYLE_RULES`] / [`MAX_SVG_STYLE_BYTES`] to keep hostile SVGs cheap.
+fn parse_css_class_rules(css_text: &str) -> HashMap<String, Vec<(String, String)>> {
+    let mut rules = HashMap::new();
+    if css_text.len() > MAX_SVG_STYLE_BYTES {
+        return rules;
+    }
+    // Bounded scanner over explicit `.class { ... }` spans (robust against malformed CSS).
+    let mut rest = css_text;
+    while rules.len() < MAX_SVG_STYLE_RULES {
+        let Some(dot) = rest.find('.') else {
+            break;
+        };
+        let Some(open_rel) = rest[dot..].find('{') else {
+            break;
+        };
+        let selector = rest[dot + 1..dot + open_rel].trim().to_string();
+        let Some(close_rel) = rest[dot + open_rel..].find('}') else {
+            break;
+        };
+        let body = &rest[dot + open_rel + 1..dot + open_rel + close_rel];
+        let declarations = parse_style_declarations(body);
+        if !selector.is_empty() && !declarations.is_empty() {
+            // Only the first class token of compound selectors (e.g. `.a.b`) is keyed.
+            let class = selector
+                .split(['.', ' ', ',', ':'])
+                .find(|token| !token.is_empty())
+                .unwrap_or(selector.as_str())
+                .to_string();
+            rules
+                .entry(class)
+                .or_insert_with(Vec::new)
+                .extend(declarations);
+        }
+        rest = &rest[dot + open_rel + close_rel + 1..];
+    }
+    rules
+}
+
+/// Resolves a presentation property for `node` with correct CSS precedence:
+/// inline `style` attribute > `.class` rule from `<style>` > direct attribute.
+/// Returns the raw property value string.
+fn extract_style_prop<'a>(
+    node: Node<'a, 'a>,
+    prop: &str,
+    rules: &HashMap<String, Vec<(String, String)>>,
+) -> Option<String> {
+    // 1. Inline style attribute wins.
+    if let Some(style_attr) = node.attribute("style")
+        && let Some((_, val)) = parse_style_declarations(style_attr)
+            .into_iter()
+            .find(|(key, _)| key == prop)
+    {
+        return Some(val);
+    }
+    // 2. Class rules from `<style>` (self, then ancestors for inherited semantics).
+    for element in std::iter::once(node).chain(node.ancestors()) {
+        if let Some(class) = element.attribute("class")
+            && let Some(declarations) = class
+                .split_whitespace()
+                .find_map(|token| rules.get(token.trim_start_matches('.')))
+            && let Some((_, val)) = declarations.iter().rev().find(|(key, _)| key == prop)
+        {
+            return Some(val.clone());
+        }
+    }
+    // 3. Direct presentation attribute on the element itself.
+    node.attribute(prop).map(str::to_owned)
 }
 
 fn build_viewport_affine(
@@ -890,5 +1038,72 @@ mod tests {
         assert_eq!(res.shapes.len(), 1);
         assert_eq!(res.shapes[0].id.as_deref(), Some("visible"));
         assert!(res.shapes[0].viewport_bbox.x.is_finite());
+    }
+
+    #[test]
+    fn svg_text_anchor_middle_end_and_inline_style_font_size_compute_exact_bounds() {
+        // text-anchor="middle" centers the estimated width on x=100; text-anchor="end"
+        // right-aligns it; inline style="font-size" overrides the attribute default.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
+            <text x="100" y="50" text-anchor="middle">AB</text>
+            <text x="200" y="100" text-anchor="end">AB</text>
+            <text x="50" y="150" style="font-size: 20px; text-anchor: end">AB</text>
+            <text x="300" y="180" font-size="40">AB</text>
+        </svg>"#;
+        let result = inspect_svg_str(svg, false).expect("valid svg");
+        assert_eq!(result.texts.len(), 4);
+
+        // Each glyph pair estimates at 2 chars * font * 0.6 wide, height = font.
+        // Default font-size is 16 => est_w = 19.2. All checks run on viewport_bbox with
+        // width=400/height=200 and viewBox 0 0 400 200, so the mapping is identity-scale 2x!
+        // viewBox 400x200 maps to width 400x200 => scale 1.0 exactly.
+        let [mid, end, styled, attr40] = &result.texts[..] else {
+            panic!("expected 4 text items");
+        };
+
+        // middle: x0 = 100 - 19.2/2 = 90.4
+        assert!(
+            (mid.viewport_bbox.x - 90.4).abs() < 1e-6,
+            "middle x0 = {}",
+            mid.viewport_bbox.x
+        );
+        assert!((mid.viewport_bbox.width - 19.2).abs() < 1e-6);
+        // end: x0 = 200 - 19.2 = 180.8
+        assert!(
+            (end.viewport_bbox.x - 180.8).abs() < 1e-6,
+            "end x0 = {}",
+            end.viewport_bbox.x
+        );
+
+        // Inline style font-size 20 => est_w = 24, anchor end => x0 = 50 - 24 = 26.
+        assert!(
+            (styled.viewport_bbox.x - 26.0).abs() < 1e-6,
+            "styled x0 = {}",
+            styled.viewport_bbox.x
+        );
+        assert!((styled.viewport_bbox.width - 24.0).abs() < 1e-6);
+        assert!((styled.viewport_bbox.height - 20.0).abs() < 1e-6);
+
+        // Presentation attribute font-size 40 => est_w = 48, start anchor.
+        assert!((attr40.viewport_bbox.x - 300.0).abs() < 1e-6);
+        assert!((attr40.viewport_bbox.width - 48.0).abs() < 1e-6);
+        assert!((attr40.viewport_bbox.height - 40.0).abs() < 1e-6);
+
+        // CSS class rules from <style> also resolve.
+        let css_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120" viewBox="0 0 300 120">
+            <style>.hdr { font-size: 10px; text-anchor: middle; }</style>
+            <text x="80" y="60" class="hdr">ABC</text>
+        </svg>"#;
+        let css_result = inspect_svg_str(css_svg, false).expect("valid svg");
+        assert_eq!(css_result.texts.len(), 1);
+        let item = &css_result.texts[0];
+        // est_w = 3 * 10 * 0.6 = 18; middle => x0 = 80 - 9 = 71 (identity viewBox map).
+        assert!(
+            (item.viewport_bbox.x - 71.0).abs() < 1e-6,
+            "css x0 = {}",
+            item.viewport_bbox.x
+        );
+        assert!((item.viewport_bbox.width - 18.0).abs() < 1e-6);
+        assert!((item.viewport_bbox.height - 10.0).abs() < 1e-6);
     }
 }

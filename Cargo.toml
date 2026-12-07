@@ -79,6 +79,11 @@ kurbo = "0.11"
 sha2 = "0.10"
 base64 = "0.22"
 
+# Archive extraction (ONNX Runtime bootstrap)
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
 # Security, Utilities, CLI & Logging
 thiserror = "2.0"
 uuid = { version = "1.16", features = ["v4", "serde"] }
@@ -127,9 +132,13 @@ core-graphics = "0.24"
 core-foundation = "0.10"
 accessibility-sys = "0.1"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSRange", "NSString"] }
-objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation", "objc2-core-graphics", "objc2-image-io"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFData", "CFCGTypes", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["objc2-core-graphics"] }
 
 [profile.release]
 lto = "thin"

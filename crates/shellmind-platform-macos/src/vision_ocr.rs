@@ -10,9 +10,12 @@ use async_trait::async_trait;
 use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
 use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSRange, NSString};
 use objc2_vision::{
-    VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
+    VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
+    VNRequestTextRecognitionLevel,
 };
 use shellmind_core::{CapturedFrame, OcrBlock, OcrWord, Result, VisionError};
 use shellmind_platform::NativeOcrEngine;
@@ -47,16 +50,6 @@ impl AppleVisionOcrEngine {
     }
 
     fn recognize_in_pool(frame: &CapturedFrame, languages: &[String]) -> Result<Vec<OcrBlock>> {
-        let mut png_bytes = Vec::with_capacity((frame.width as usize) * (frame.height as usize));
-        PngEncoder::new(&mut png_bytes)
-            .write_image(
-                &frame.rgba,
-                frame.width,
-                frame.height,
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(|e| VisionError::Internal(format!("Apple Vision PNG encode failed: {e}")))?;
-
         let req = VNRecognizeTextRequest::new();
         req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
         req.setUsesLanguageCorrection(true);
@@ -88,13 +81,36 @@ impl AppleVisionOcrEngine {
             req.setAutomaticallyDetectsLanguage(true);
         }
 
-        let ns_data = NSData::with_bytes(&png_bytes);
+        // Zero-PNG primary path: build a CGImage directly from the raw RGBA buffer
+        // (CGDataProvider -> CGImage -> VNImageRequestHandler::initWithCGImage_options),
+        // eliminating the redundant RGBA -> PNG encode -> NSData -> PNG decode roundtrip.
         let options = NSDictionary::new();
-        let handler = VNImageRequestHandler::initWithData_options(
-            VNImageRequestHandler::alloc(),
-            &ns_data,
-            &options,
-        );
+        let handler = match Self::cgimage_handler_from_frame(frame, &options) {
+            Ok(handler) => handler,
+            Err(cg_err) => {
+                // Fallback (same-OS, same-accuracy) path: PNG-encoded NSData handler. The
+                // fallback only triggers when CoreGraphics refuses the raw buffer layout.
+                let mut png_bytes =
+                    Vec::with_capacity((frame.width as usize) * (frame.height as usize));
+                PngEncoder::new(&mut png_bytes)
+                    .write_image(
+                        &frame.rgba,
+                        frame.width,
+                        frame.height,
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| {
+                        VisionError::Internal(format!("Apple Vision PNG encode failed: {e}"))
+                    })?;
+                let ns_data = NSData::with_bytes(&png_bytes);
+                let _ = cg_err;
+                VNImageRequestHandler::initWithData_options(
+                    VNImageRequestHandler::alloc(),
+                    &ns_data,
+                    &options,
+                )
+            }
+        };
 
         let vn_req: &VNRequest = &req;
         let requests = NSArray::from_slice(&[vn_req]);
@@ -168,6 +184,81 @@ impl AppleVisionOcrEngine {
         }
 
         Ok(blocks)
+    }
+}
+
+/// No-op `CGDataProvider` release callback: the RGBA buffer outlives every CGImage built
+/// from it inside `recognize_in_pool` (the frame borrow spans the whole recognition call).
+unsafe extern "C-unwind" fn noop_provider_release(
+    _info: *mut std::ffi::c_void,
+    _data: std::ptr::NonNull<std::ffi::c_void>,
+    _size: usize,
+) {
+}
+
+impl AppleVisionOcrEngine {
+    /// Builds a `VNImageRequestHandler` over a zero-copy `CGImage` constructed directly
+    /// from the captured RGBA8 buffer (no PNG encode/decode roundtrip).
+    fn cgimage_handler_from_frame<'a>(
+        frame: &'a CapturedFrame,
+        options: &'a NSDictionary<VNImageOption, AnyObject>,
+    ) -> Result<Retained<VNImageRequestHandler>> {
+        use objc2_core_graphics::{
+            CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+            CGImageAlphaInfo,
+        };
+
+        let expected = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| VisionError::PayloadTooLarge("frame dimensions overflow".into()))?;
+        if frame.rgba.len() < expected {
+            return Err(VisionError::Internal(format!(
+                "RGBA buffer {} bytes too small for {}x{} frame",
+                frame.rgba.len(),
+                frame.width,
+                frame.height
+            )));
+        }
+        let bytes_per_row = (frame.width as usize) * 4;
+        // SAFETY: `frame.rgba` outlives the handler (the caller holds the frame borrow for
+        // the whole recognition call) and the no-op release callback never frees it.
+        let provider = unsafe {
+            CGDataProvider::with_data(
+                std::ptr::null_mut(),
+                frame.rgba.as_ptr().cast(),
+                frame.rgba.len(),
+                Some(noop_provider_release),
+            )
+        }
+        .ok_or_else(|| VisionError::Internal("CGDataProvider creation failed".into()))?;
+        let color_space =
+            CGColorSpace::with_name(unsafe { Some(&objc2_core_graphics::kCGColorSpaceSRGB) })
+                .ok_or_else(|| VisionError::Internal("sRGB color space unavailable".into()))?;
+        let cg_image = unsafe {
+            CGImage::new(
+                frame.width as usize,
+                frame.height as usize,
+                8,
+                32,
+                bytes_per_row,
+                Some(&color_space),
+                CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+                Some(&provider),
+                std::ptr::null(),
+                true,
+                CGColorRenderingIntent(0), // kCGRenderingIntentDefault
+            )
+        }
+        .ok_or_else(|| VisionError::Internal("CGImage creation from RGBA failed".into()))?;
+
+        Ok(unsafe {
+            VNImageRequestHandler::initWithCGImage_options(
+                VNImageRequestHandler::alloc(),
+                &cg_image,
+                options,
+            )
+        })
     }
 }
 

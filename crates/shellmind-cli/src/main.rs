@@ -23,9 +23,10 @@ use shellmind_mcp::{
 };
 use shellmind_platform::{MockPlatformBackend, PlatformBackend};
 use shellmind_vision::{
-    allowlisted_languages, compute_auto_language_combo, detect_visual_boxes,
-    ensure_languages_with_state, inspect_svg_str, install_onnx_ppocr_models,
-    list_installed_languages, onnx_engine_status, probe_tesseract_binary, render_som_overlay_png,
+    OcrScriptPack, allowlisted_languages, compute_auto_language_combo, detect_visual_boxes,
+    ensure_languages_with_state, inspect_svg_str, install_onnx_ppocr_models, install_onnx_runtime,
+    install_script_pack, list_installed_languages, onnx_engine_status, probe_tesseract_binary,
+    render_som_overlay_png,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -74,7 +75,12 @@ enum EngineCommand {
     /// Show OCR engine readiness (OS-Native, ONNX PP-OCR runtime/models, Tesseract binary & catalog).
     Status,
     /// Download optional ONNX PP-OCR models (`det.onnx`, `rec.onnx`, `keys.txt`) into OS cache dir.
+    /// With `--script`, installs a pinned multilingual pack AND auto-bootstraps the pinned
+    /// official `libonnxruntime` (SHA-256 verified) into `onnx_runtime_dir` - one command.
     Install {
+        /// OCR script pack (`eng`, `latin`, `cjk`, `cyrillic`, `arabic`, `devanagari`).
+        #[arg(long)]
+        script: Option<String>,
         /// HTTPS URL for DBNet detection ONNX model (`det.onnx`).
         #[arg(long, default_value = DEFAULT_PPOCR_DET_URL)]
         det_url: String,
@@ -998,30 +1004,69 @@ async fn main() {
                 );
             }
             EngineCommand::Install {
+                script,
                 det_url,
                 rec_url,
                 keys_url,
-            } => match install_onnx_ppocr_models(&paths, &det_url, &rec_url, &keys_url).await {
-                Ok(status) => {
-                    let out = serde_json::json!({
-                        "ok": true,
-                        "onnx_ppocr": status,
-                        "note": if status.runtime_installed {
-                            "ONNX PP-OCR runtime and models are ready."
-                        } else {
-                            "PP-OCR models downloaded; place libonnxruntime.{so,dylib} / onnxruntime.dll into onnx_runtime_dir (or set ORT_DYLIB_PATH) to activate Tier-2 ONNX inference."
-                        }
+            } => {
+                // 1-command bootstrap: pinned libonnxruntime first (idempotent), then models.
+                let runtime_result = install_onnx_runtime(&paths).await;
+                if let Err(e) = &runtime_result {
+                    eprintln!("onnxruntime bootstrap warning: {e}");
+                }
+                if let Some(script_raw) = script.as_deref() {
+                    let parsed = OcrScriptPack::parse(script_raw).ok_or_else(|| {
+                        shellmind_core::VisionError::InvalidInput(format!(
+                            "unknown script '{script_raw}' (expected eng, latin, cjk, cyrillic, arabic, devanagari)"
+                        ))
                     });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
-                    );
+                    match parsed {
+                        Ok(pack) => match install_script_pack(&paths, pack).await {
+                            Ok(pack_dir) => {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "script": pack.dir_name(),
+                                        "pack_dir": pack_dir.display().to_string(),
+                                        "onnxruntime": runtime_result.as_ref().ok().map(|p| p.display().to_string())
+                                    })
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("engine install error: {e}");
+                                std::process::exit(1);
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("engine install error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    match install_onnx_ppocr_models(&paths, &det_url, &rec_url, &keys_url).await {
+                        Ok(status) => {
+                            let out = serde_json::json!({
+                                "ok": true,
+                                "onnx_ppocr": status,
+                                "note": if status.runtime_installed {
+                                    "ONNX PP-OCR runtime and models are ready."
+                                } else {
+                                    "PP-OCR models downloaded; place libonnxruntime.{so,dylib} / onnxruntime.dll into onnx_runtime_dir (or set ORT_DYLIB_PATH) to activate Tier-2 ONNX inference."
+                                }
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("engine install error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
-                Err(e) => {
-                    eprintln!("engine install error: {e}");
-                    std::process::exit(1);
-                }
-            },
+            }
         },
         Commands::Pause => {
             if let Err(e) = paths.ensure_dirs() {

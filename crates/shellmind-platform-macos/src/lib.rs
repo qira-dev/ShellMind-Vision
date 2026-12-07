@@ -9,6 +9,8 @@ pub mod ax;
 #[cfg(target_os = "macos")]
 pub mod quartz;
 #[cfg(target_os = "macos")]
+pub mod screencapturekit;
+#[cfg(target_os = "macos")]
 pub mod vision_ocr;
 
 /// Returns true when compiled for macOS.
