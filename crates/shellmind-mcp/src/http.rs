@@ -333,9 +333,17 @@ async fn handle_sse_message(
         }
     };
 
+    let progress_tx = tx.clone();
+    let scope = crate::protocol::RequestScope {
+        session_id: Some(query.session_id.clone()),
+        progress_sink: Some(std::sync::Arc::new(move |value: Value| {
+            if let Ok(line) = serde_json::to_string(&value) {
+                let _ = progress_tx.try_send(line);
+            }
+        })),
+    };
     if let Some(resp_val) =
-        dispatch_payload_with_session(&state.runtime, payload, Some(query.session_id.as_str()))
-            .await
+        crate::protocol::dispatch_payload_with_scope(&state.runtime, payload, scope).await
     {
         let serialized = serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".into());
         match tx.try_send(serialized) {

@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::handlers::McpRuntime;
-use crate::protocol::{JsonRpcResponse, dispatch_payload_with_session};
+use crate::protocol::{JsonRpcResponse, RequestScope, dispatch_payload_with_scope};
 
 /// Maximum concurrent in-flight MCP requests per stdio session.
 const MAX_CONCURRENT_STDIO_REQUESTS: usize = 32;
@@ -141,9 +141,18 @@ where
 
         in_flight.spawn(async move {
             let _permit = permit;
-            if let Some(resp) =
-                dispatch_payload_with_session(&rt, payload, Some(sid_clone.as_str())).await
-            {
+            // Out-of-band progress frames share the stdio writer channel; a full buffer
+            // simply drops advisory progress updates (never blocks tool execution).
+            let progress_tx = tx_clone.clone();
+            let scope = RequestScope {
+                session_id: Some(sid_clone.to_string()),
+                progress_sink: Some(Arc::new(move |value: Value| {
+                    if let Ok(line) = serde_json::to_string(&value) {
+                        let _ = progress_tx.try_send(line);
+                    }
+                })),
+            };
+            if let Some(resp) = dispatch_payload_with_scope(&rt, payload, scope).await {
                 let out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
                 let _ = tx_clone.send(out).await;
             }

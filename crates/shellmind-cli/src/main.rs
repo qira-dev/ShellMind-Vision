@@ -12,7 +12,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use fs2::FileExt;
 use image::{Rgba, RgbaImage};
-use plugin_installer::{PluginHost, install_for_host};
+use plugin_installer::{PluginHost, install_for_host, uninstall_from_hosts_in};
 use shellmind_core::{
     A11yRole, A11yState, AppPaths, CaptureTransform, CheckStatus, CompactFormat, DoctorCheck,
     ElementSource, LogicalPoint, SafetyPolicy, UiElement, UiSnapshot, sha256_hex,
@@ -145,7 +145,7 @@ enum Commands {
     },
     /// Install (or preview with `--dry-run`) MCP server config, skills, and rules for AI coding hosts.
     InstallPlugin {
-        /// Target AI host (`antigravity`, `claude`, `cursor`, `windsurf`, `zed`, `codex`, `all`).
+        /// Target AI host (`antigravity`, `claude`, `cursor`, `windsurf`, `zed`, `codex`, `vscode`, `cline`, `opencode`, `print-mcp`, `all`).
         #[arg(long, value_enum, default_value_t = PluginHost::All)]
         target: PluginHost,
         /// Print generated config paths and skills without writing files.
@@ -154,6 +154,55 @@ enum Commands {
         /// Configure plugin entries to run `--in-process` instead of singleton daemon proxy.
         #[arg(long, default_value_t = false)]
         in_process: bool,
+    },
+    /// Stop the daemon and remove ONLY shellmind-vision MCP entries, skills, and rules
+    /// from all detected hosts, preserving every other server and all comments.
+    Uninstall {
+        /// Also delete the downloaded OCR model cache (`cache/models`).
+        #[arg(long, default_value_t = false)]
+        purge_cache: bool,
+        /// Report what would be removed without writing or deleting anything.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Directly inspect a local SVG or raster image file (JSON output, no MCP boilerplate).
+    Inspect {
+        /// Path to a local `.svg`, `.png`, `.jpg`, `.webp`, `.bmp`, or `.tiff` file.
+        path: PathBuf,
+        /// Include geometric shapes when inspecting `.svg` files.
+        #[arg(long, default_value_t = false)]
+        include_shapes: bool,
+        /// Comma-separated OCR language codes (e.g. `eng,ben`).
+        #[arg(long, value_delimiter = ',')]
+        languages: Vec<String>,
+    },
+    /// Run OCR directly on a local image file or live desktop/window screenshot.
+    Ocr {
+        /// Optional local image path (omit to capture live screen/window).
+        path: Option<PathBuf>,
+        /// Target window ID when capturing live screen.
+        #[arg(long)]
+        window: Option<String>,
+        /// Comma-separated OCR language codes (e.g. `eng,ben`).
+        #[arg(long, value_delimiter = ',')]
+        languages: Vec<String>,
+    },
+    /// List visible desktop windows as structured JSON.
+    Windows,
+    /// Observe the live UI tree (and optional OCR) returning compact `@eN` elements as JSON.
+    Observe {
+        /// Optional target window ID (defaults to focused window).
+        #[arg(long)]
+        window: Option<String>,
+        /// Include OCR fusion over a RAM screenshot.
+        #[arg(long, default_value_t = false)]
+        ocr: bool,
+        /// Compact snapshot format (`yaml` or `json`).
+        #[arg(long, default_value = "yaml")]
+        format: String,
+        /// Comma-separated OCR language codes when `--ocr` is enabled.
+        #[arg(long, value_delimiter = ',')]
+        languages: Vec<String>,
     },
     /// Run empirical local latency, SVG, contour, SoM, and token-compaction benchmarks.
     Bench,
@@ -927,10 +976,10 @@ async fn main() {
         }
     };
     let backend = build_backend(cli.mock);
-    let bin_hash = current_binary_sha256();
 
     match cli.command {
         Commands::Up => {
+            let bin_hash = current_binary_sha256();
             match ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await {
                 Ok(report) => println!(
                     "{}",
@@ -949,8 +998,34 @@ async fn main() {
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
             );
         }
+        Commands::Uninstall {
+            purge_cache,
+            dry_run,
+        } => {
+            // Stop the singleton daemon cleanly first (best-effort; uninstall proceeds
+            // even when no daemon is running).
+            let stopped = stop_daemon(&paths, &cli.host, cli.port).await;
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+            let report = uninstall_from_hosts_in(
+                &home,
+                &PluginHost::all_hosts(),
+                purge_cache,
+                dry_run,
+                true,
+                Some(&paths.cache_dir),
+            );
+            let mut out = report;
+            out["daemon_stopped"] = stopped;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+            );
+        }
         Commands::Restart => {
             let stopped = stop_daemon(&paths, &cli.host, cli.port).await;
+            let bin_hash = current_binary_sha256();
             match ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await {
                 Ok(started) => println!(
                     "{}",
@@ -1243,7 +1318,133 @@ async fn main() {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "shellmind-vision", &mut std::io::stdout());
         }
+        Commands::Inspect {
+            path,
+            include_shapes,
+            languages,
+        } => {
+            let runtime = McpRuntime::new(backend, policy, paths, "cli-direct".into());
+            let is_svg = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            let res = if is_svg {
+                runtime
+                    .call_tool(
+                        "inspect_svg",
+                        serde_json::json!({
+                            "file_path": path.display().to_string(),
+                            "include_shapes": include_shapes
+                        }),
+                    )
+                    .await
+            } else {
+                runtime
+                    .call_tool(
+                        "inspect_image_ocr",
+                        serde_json::json!({
+                            "file_path": path.display().to_string(),
+                            "languages": languages
+                        }),
+                    )
+                    .await
+            };
+            match res {
+                Ok(val) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("inspect error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Ocr {
+            path,
+            window,
+            languages,
+        } => {
+            let runtime = McpRuntime::new(backend, policy, paths, "cli-direct".into());
+            let res = if let Some(p) = path {
+                runtime
+                    .call_tool(
+                        "inspect_image_ocr",
+                        serde_json::json!({
+                            "file_path": p.display().to_string(),
+                            "languages": languages
+                        }),
+                    )
+                    .await
+            } else {
+                runtime
+                    .call_tool(
+                        "screenshot_and_ocr",
+                        serde_json::json!({
+                            "window_id": window,
+                            "languages": languages
+                        }),
+                    )
+                    .await
+            };
+            match res {
+                Ok(val) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("ocr error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Windows => {
+            let runtime = McpRuntime::new(backend, policy, paths, "cli-direct".into());
+            match runtime
+                .call_tool("list_windows", serde_json::json!({}))
+                .await
+            {
+                Ok(val) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("windows error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Observe {
+            window,
+            ocr,
+            format,
+            languages,
+        } => {
+            let runtime = McpRuntime::new(backend, policy, paths, "cli-direct".into());
+            match runtime
+                .call_tool(
+                    "observe_ui",
+                    serde_json::json!({
+                        "window_id": window,
+                        "include_ocr": ocr,
+                        "format": format,
+                        "languages": languages
+                    }),
+                )
+                .await
+            {
+                Ok(val) => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                ),
+                Err(e) => {
+                    eprintln!("observe error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::Status => {
+            let bin_hash = current_binary_sha256();
             let url = format!("http://{}:{}/health", format_url_host(&cli.host), cli.port);
             if let Some(health) = fetch_health(&cli.host, cli.port).await {
                 let parity = health.binary_sha256 == bin_hash;
@@ -1262,6 +1463,7 @@ async fn main() {
             }
         }
         Commands::Serve => {
+            let bin_hash = current_binary_sha256();
             if let Err(e) = validate_bind_host(&cli.host) {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -1317,12 +1519,18 @@ async fn main() {
         Commands::Stdio { in_process } => {
             init_logging(&paths.logs_dir, true);
             if in_process {
-                let runtime = Arc::new(McpRuntime::new(backend, policy, paths, bin_hash));
+                let runtime = Arc::new(McpRuntime::new(
+                    backend,
+                    policy,
+                    paths,
+                    "stdio-in-process".into(),
+                ));
                 if let Err(e) = run_stdio_in_process(runtime).await {
                     eprintln!("stdio MCP error: {e}");
                     std::process::exit(1);
                 }
             } else {
+                let bin_hash = current_binary_sha256();
                 if let Err(e) =
                     ensure_daemon_up(&paths, &cli.host, cli.port, cli.mock, &bin_hash).await
                 {

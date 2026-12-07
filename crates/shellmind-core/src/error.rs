@@ -13,6 +13,7 @@ pub enum ErrorCode {
     ScreenLocked,
     WindowNotFound,
     WindowOccluded,
+    RequestCancelled,
     StaleElementRef,
     OcrEngineFailed,
     ActionTimeoutUnknownState,
@@ -83,6 +84,9 @@ pub enum VisionError {
     #[error("stale or unknown element reference: {0}")]
     StaleElementRef(String),
 
+    #[error("request cancelled by client: {0}")]
+    Cancelled(String),
+
     #[error("OCR engine failed: {0}")]
     OcrEngineFailed(String),
 
@@ -137,6 +141,7 @@ impl VisionError {
             Self::ScreenLocked { .. } => ErrorCode::ScreenLocked,
             Self::WindowNotFound(_) => ErrorCode::WindowNotFound,
             Self::WindowOccluded(_) => ErrorCode::WindowOccluded,
+            Self::Cancelled(_) => ErrorCode::RequestCancelled,
             Self::StaleElementRef(_) => ErrorCode::StaleElementRef,
             Self::OcrEngineFailed(_) => ErrorCode::OcrEngineFailed,
             Self::ActionTimeoutUnknownState(_) => ErrorCode::ActionTimeoutUnknownState,

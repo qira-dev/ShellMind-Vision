@@ -1195,6 +1195,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+
+[[package]]
 name = "kurbo"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2164,6 +2170,7 @@ dependencies = [
  "clap_complete",
  "fs2",
  "image",
+ "jsonc-parser",
  "reqwest",
  "serde_json",
  "shellmind-core",
@@ -2223,6 +2230,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tower",
  "tracing",
  "uuid",
@@ -2606,6 +2614,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

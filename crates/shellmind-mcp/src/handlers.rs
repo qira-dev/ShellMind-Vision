@@ -115,6 +115,10 @@ pub struct McpRuntime {
     pub input_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Sliding 1-second window of mutating-call instants enforcing `SafetyPolicy::max_actions_per_sec`.
     mutation_times: Arc<parking_lot::Mutex<std::collections::VecDeque<Instant>>>,
+    /// In-flight JSON-RPC request id -> cancellation token for `notifications/cancelled`.
+    pub in_flight: Arc<
+        parking_lot::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+    >,
     /// Redacted daily-rotating audit trail for mutating tool calls.
     pub audit: shellmind_core::AuditLogger,
 }
@@ -127,6 +131,68 @@ impl fmt::Debug for McpRuntime {
             .field("binary_sha256", &self.binary_sha256)
             .field("runtime_mode", &self.runtime_mode)
             .finish_non_exhaustive()
+    }
+}
+
+/// Progress reporter invoked as `(progress, total, message)` for MCP
+/// `notifications/progress` emission.
+pub type ProgressReporter = Arc<dyn Fn(u64, Option<u64>, &str) + Send + Sync>;
+
+/// Per-request execution context carrying the client's cancellation token and progress
+/// reporter. Default contexts are used by direct/in-process callers and tests.
+#[derive(Clone, Default)]
+pub struct CallContext {
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
+    pub progress: Option<ProgressReporter>,
+}
+
+impl std::fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallContext")
+            .field("cancelled", &self.is_cancelled())
+            .field("has_progress", &self.progress.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CallContext {
+    /// Returns true when the client cancelled this request.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+
+    /// Fails fast with `REQUEST_CANCELLED` when the client cancelled this request.
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(VisionError::Cancelled("request cancelled by client".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Emits one progress notification when the client requested progress.
+    pub fn report(&self, progress: u64, total: Option<u64>, message: &str) {
+        if let Some(reporter) = &self.progress {
+            reporter(progress, total, message);
+        }
+    }
+}
+
+/// Sleeps for `duration`, waking immediately with `REQUEST_CANCELLED` when the request is
+/// cancelled so long polling loops never linger after `notifications/cancelled`.
+async fn sleep_or_cancel(duration: Duration, ctx: &CallContext) -> Result<()> {
+    if let Some(token) = &ctx.cancel {
+        tokio::select! {
+            () = tokio::time::sleep(duration) => Ok(()),
+            () = token.cancelled() => Err(VisionError::Cancelled(
+                "request cancelled by client".into(),
+            )),
+        }
+    } else {
+        tokio::time::sleep(duration).await;
+        Ok(())
     }
 }
 
@@ -179,6 +245,7 @@ impl McpRuntime {
             runtime_mode,
             input_mutex: Arc::new(tokio::sync::Mutex::new(())),
             mutation_times: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
+            in_flight: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -365,6 +432,19 @@ impl McpRuntime {
         name: &str,
         args: Value,
     ) -> Result<ToolCallOutput> {
+        self.call_tool_output_with_context(session_id, name, args, &CallContext::default())
+            .await
+    }
+
+    /// Context-aware tool call carrying cancellation + progress semantics.
+    pub async fn call_tool_output_with_context(
+        &self,
+        session_id: Option<&str>,
+        name: &str,
+        args: Value,
+        ctx: &CallContext,
+    ) -> Result<ToolCallOutput> {
+        ctx.check_cancelled()?;
         let canonical = match name {
             "deep_atspi_tree" => "deep_a11y_tree",
             "atspi_invoke_node" => "a11y_invoke_node",
@@ -375,7 +455,10 @@ impl McpRuntime {
             "observe_ui" => self.handle_observe_ui(session_id, parse(args)?).await,
             "screenshot" => self.handle_screenshot(parse(args)?).await,
             "clipboard_read" => self.handle_clipboard_read(parse(args)?).await,
-            "batch_actions" => self.handle_batch_actions(session_id, parse(args)?).await,
+            "batch_actions" => {
+                self.handle_batch_actions(session_id, parse(args)?, ctx)
+                    .await
+            }
             other => {
                 let is_mutating = MUTATING_TOOLS.contains(&other);
                 if is_mutating {
@@ -388,7 +471,7 @@ impl McpRuntime {
                 } else {
                     None
                 };
-                let outcome = self.dispatch_tool_value(session_id, other, args).await;
+                let outcome = self.dispatch_tool_value(session_id, other, args, ctx).await;
                 if is_mutating {
                     match &outcome {
                         Ok(value) => {
@@ -422,25 +505,26 @@ impl McpRuntime {
         session_id: Option<&str>,
         canonical: &str,
         args: Value,
+        ctx: &CallContext,
     ) -> Result<Value> {
         match canonical {
             // Category A
             "query_ui" => self.handle_query_ui(session_id, parse(args)?).await,
-            "wait_for" => self.handle_wait_for(session_id, parse(args)?).await,
+            "wait_for" => self.handle_wait_for(session_id, parse(args)?, ctx).await,
             "get_ui_diff" => self.handle_get_ui_diff(session_id, &parse(args)?),
             // Category B
             "act" => self.handle_act(session_id, parse(args)?).await,
             "fill" => self.handle_fill(session_id, parse(args)?).await,
             // Category C
             "screenshot_and_ocr" => self.handle_screenshot_and_ocr(parse(args)?).await,
-            "inspect_image_ocr" => self.handle_inspect_image_ocr(parse(args)?).await,
+            "inspect_image_ocr" => self.handle_inspect_image_ocr(parse(args)?, ctx).await,
             "find_text_in_image" => self.handle_find_text_in_image(parse(args)?).await,
             "inspect_svg" => {
                 let a: InspectSvgArgs = parse(args)?;
                 let res = inspect_svg_file(Path::new(&a.file_path), a.include_shapes)?;
                 Ok(json!({ "ok": true, "svg": res }))
             }
-            "ensure_language" => self.handle_ensure_language(parse(args)?).await,
+            "ensure_language" => self.handle_ensure_language(parse(args)?, ctx).await,
             // Category D
             "list_monitors" => {
                 let monitors = self.backend.monitors().list_monitors().await?;
@@ -1266,7 +1350,12 @@ impl McpRuntime {
         }))
     }
 
-    async fn handle_wait_for(&self, session_id: Option<&str>, args: WaitForArgs) -> Result<Value> {
+    async fn handle_wait_for(
+        &self,
+        session_id: Option<&str>,
+        args: WaitForArgs,
+        ctx: &CallContext,
+    ) -> Result<Value> {
         let cond = args.condition.as_str();
         if !matches!(
             cond,
@@ -1298,6 +1387,7 @@ impl McpRuntime {
 
         if cond == "window_opens" {
             loop {
+                ctx.check_cancelled()?;
                 let windows = self.backend.windows().list_windows().await?;
                 if let Some(found) = windows
                     .into_iter()
@@ -1316,7 +1406,7 @@ impl McpRuntime {
                         "wait_for(window_opens:{needle}) timed out after {clamped_timeout}ms"
                     )));
                 }
-                tokio::time::sleep(poll).await;
+                sleep_or_cancel(poll, ctx).await?;
             }
         }
 
@@ -1345,6 +1435,7 @@ impl McpRuntime {
         };
 
         loop {
+            ctx.check_cancelled()?;
             // Do NOT register intermediate polling snapshots so the client's LRU snapshot ring
             // is never evicted by wait_for retries.
             let (snap, _) = self
@@ -1400,7 +1491,7 @@ impl McpRuntime {
                 }
                 scrolls_done += 1;
             }
-            tokio::time::sleep(poll).await;
+            sleep_or_cancel(poll, ctx).await?;
         }
     }
 
@@ -1679,6 +1770,7 @@ impl McpRuntime {
         &self,
         session_id: Option<&str>,
         args: BatchActionsArgs,
+        ctx: &CallContext,
     ) -> Result<ToolCallOutput> {
         let hard_cap = args.steps.len() > MAX_BATCH_STEPS;
         let policy_cap = args.steps.len() > self.policy.max_batch_steps;
@@ -1694,7 +1786,9 @@ impl McpRuntime {
         let mut results = Vec::with_capacity(args.steps.len());
         let mut images: Vec<(String, String)> = Vec::new();
         let mut all_ok = true;
+        let total_steps = args.steps.len() as u64;
         for (idx, step) in args.steps.into_iter().enumerate() {
+            ctx.check_cancelled()?;
             if step.tool == "batch_actions" {
                 let err =
                     VisionError::InvalidInput("nested batch_actions calls are forbidden".into());
@@ -1739,6 +1833,11 @@ impl McpRuntime {
                         "ok": step_ok,
                         "result": res
                     }));
+                    ctx.report(
+                        idx as u64 + 1,
+                        Some(total_steps),
+                        &format!("completed {}", step.tool),
+                    );
                     if !step_ok {
                         all_ok = false;
                         if args.abort_on_error {
@@ -1955,7 +2054,11 @@ impl McpRuntime {
         }))
     }
 
-    async fn handle_inspect_image_ocr(&self, args: InspectImageOcrArgs) -> Result<Value> {
+    async fn handle_inspect_image_ocr(
+        &self,
+        args: InspectImageOcrArgs,
+        ctx: &CallContext,
+    ) -> Result<Value> {
         let mut paths_to_scan = Vec::new();
         if let Some(p) = args.file_path {
             paths_to_scan.push(p);
@@ -1981,7 +2084,9 @@ impl McpRuntime {
 
         let mut results = Vec::with_capacity(paths_to_scan.len());
         let mut all_ok = true;
-        for raw_path in paths_to_scan {
+        let total_files = paths_to_scan.len() as u64;
+        for (index, raw_path) in paths_to_scan.into_iter().enumerate() {
+            ctx.check_cancelled()?;
             match self
                 .inspect_single_image(&raw_path, &langs, args.ocr_engine)
                 .await
@@ -1996,6 +2101,7 @@ impl McpRuntime {
                     }));
                 }
             }
+            ctx.report(index as u64 + 1, Some(total_files), &raw_path);
         }
 
         Ok(json!({ "ok": all_ok, "results": results }))
@@ -2115,7 +2221,11 @@ impl McpRuntime {
         }))
     }
 
-    async fn handle_ensure_language(&self, args: EnsureLanguageArgs) -> Result<Value> {
+    async fn handle_ensure_language(
+        &self,
+        args: EnsureLanguageArgs,
+        ctx: &CallContext,
+    ) -> Result<Value> {
         let prev_active =
             resolve_effective_languages(&self.paths.models_dir(), &self.paths.state_dir, &[]);
         let mut combined = Vec::new();
@@ -2130,6 +2240,8 @@ impl McpRuntime {
         }
         combined.extend(args.languages);
 
+        ctx.check_cancelled()?;
+        ctx.report(0, Some(1), "checking OCR language models");
         let status = ensure_languages_with_state(
             &self.paths.models_dir(),
             &self.paths.state_dir,
@@ -2138,6 +2250,8 @@ impl McpRuntime {
             args.set_active,
         )
         .await?;
+        ctx.check_cancelled()?;
+        ctx.report(1, Some(1), "OCR language models ready");
         if !status.downloaded.is_empty() || status.active != prev_active {
             self.frame_cache.invalidate_all();
             self.file_ocr_cache.invalidate_all();

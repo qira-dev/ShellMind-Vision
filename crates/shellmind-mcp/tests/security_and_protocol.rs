@@ -1461,3 +1461,154 @@ async fn audit_jsonl_never_logs_typed_text_or_passwords() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn mcp_cancelled_notification_aborts_inflight_wait_for_immediately() {
+    use shellmind_mcp::{RequestScope, dispatch_payload_with_scope, dispatch_payload_with_session};
+
+    let base = std::env::temp_dir().join(format!("smv-cancel-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let runtime = Arc::new(McpRuntime::new(
+        Arc::new(MockPlatformBackend::new()),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    ));
+
+    // Long-running wait_for that would normally poll for 30 seconds.
+    let rt = runtime.clone();
+    let wait = tokio::spawn(async move {
+        dispatch_payload_with_scope(
+            &rt,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for",
+                    "arguments": {
+                        "condition": "text_appears",
+                        "target": "never-ever-appears-cancel-test",
+                        "window_id": "win-1",
+                        "timeout_ms": 30000,
+                        "poll_interval_ms": 100
+                    }
+                }
+            }),
+            RequestScope {
+                session_id: Some("cancel-session".into()),
+                progress_sink: None,
+            },
+        )
+        .await
+    });
+
+    // Let the request register its in-flight token and enter the polling loop.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let cancelled_at = std::time::Instant::now();
+    let cancellation_response = dispatch_payload_with_session(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 77, "reason": "test cancellation" }
+        }),
+        Some("cancel-session"),
+    )
+    .await;
+    assert!(
+        cancellation_response.is_none(),
+        "cancelled notification must not emit a response"
+    );
+
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+        .await
+        .expect("wait_for must abort promptly after notifications/cancelled")
+        .expect("spawned dispatch must not panic")
+        .expect("tools/call must return a JSON-RPC response");
+    let abort_latency = cancelled_at.elapsed();
+    assert!(
+        abort_latency < std::time::Duration::from_millis(1500),
+        "cancellation must be immediate, took {abort_latency:?}"
+    );
+
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["error_code"],
+        "REQUEST_CANCELLED"
+    );
+
+    // The in-flight registry is empty again (no token leak).
+    assert!(runtime.in_flight.lock().is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn mcp_progress_token_emits_batch_progress_notifications() {
+    use shellmind_mcp::{RequestScope, dispatch_payload_with_scope};
+
+    let base = std::env::temp_dir().join(format!("smv-progress-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let runtime = McpRuntime::new(
+        Arc::new(MockPlatformBackend::new()),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let scope = RequestScope {
+        session_id: Some("progress-session".into()),
+        progress_sink: Some(Arc::new(move |value: Value| {
+            sink_events.lock().unwrap().push(value);
+        })),
+    };
+
+    let response = dispatch_payload_with_scope(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "_meta": { "progressToken": "tok-1" },
+            "params": {
+                "name": "batch_actions",
+                "arguments": {
+                    "steps": [
+                        { "tool": "list_monitors", "args": {} },
+                        { "tool": "list_windows", "args": {} }
+                    ]
+                },
+                "_meta": { "progressToken": "tok-1" }
+            }
+        }),
+        scope,
+    )
+    .await
+    .expect("JSON-RPC response");
+
+    assert_eq!(response["result"]["structuredContent"]["ok"], true);
+    let events = events.lock().unwrap();
+    assert!(
+        events.len() >= 2,
+        "expected at least one progress notification per batch step, got {}",
+        events.len()
+    );
+    assert_eq!(events[0]["method"], "notifications/progress");
+    assert_eq!(events[0]["params"]["progressToken"], "tok-1");
+    assert_eq!(events[0]["params"]["progress"], 1);
+    assert_eq!(events[0]["params"]["total"], 2);
+    assert_eq!(events[1]["params"]["progress"], 2);
+    assert!(
+        events[1]["params"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("list_windows"))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,9 +1,37 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use std::sync::Arc;
+
 use crate::SUPPORTED_MCP_VERSIONS;
-use crate::handlers::McpRuntime;
+use crate::handlers::{CallContext, McpRuntime, ProgressReporter};
 use crate::schemas::all_tool_definitions;
+
+/// Optional per-request streaming scope: session id plus a sink for out-of-band
+/// `notifications/progress` frames (stdio writer channel or SSE session sender).
+#[derive(Clone, Default)]
+pub struct RequestScope {
+    pub session_id: Option<String>,
+    pub progress_sink: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for RequestScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestScope")
+            .field("session_id", &self.session_id)
+            .field("has_progress_sink", &self.progress_sink.is_some())
+            .finish()
+    }
+}
+
+/// Canonical in-flight key for a JSON-RPC request id (numbers and strings both supported).
+pub fn request_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(n) => Some(format!("n:{n}")),
+        Value::String(s) => Some(format!("s:{s}")),
+        _ => None,
+    }
+}
 
 /// JSON-RPC 2.0 request object.
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +101,24 @@ pub async fn dispatch_payload_with_session(
     payload: Value,
     session_id: Option<&str>,
 ) -> Option<Value> {
+    dispatch_payload_with_scope(
+        runtime,
+        payload,
+        RequestScope {
+            session_id: session_id.map(str::to_owned),
+            progress_sink: None,
+        },
+    )
+    .await
+}
+
+/// Full dispatch carrying a [`RequestScope`] with progress streaming support. Used by the
+/// stdio transport (writer channel) and the HTTP SSE transport (per-session sender).
+pub async fn dispatch_payload_with_scope(
+    runtime: &McpRuntime,
+    payload: Value,
+    scope: RequestScope,
+) -> Option<Value> {
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
@@ -83,7 +129,7 @@ pub async fn dispatch_payload_with_session(
             }
             let mut responses = Vec::new();
             for item in items {
-                if let Some(resp) = dispatch_single_value(runtime, item, session_id).await {
+                if let Some(resp) = dispatch_single_value(runtime, item, &scope).await {
                     responses.push(serde_json::to_value(resp).unwrap_or(Value::Null));
                 }
             }
@@ -93,16 +139,24 @@ pub async fn dispatch_payload_with_session(
                 Some(Value::Array(responses))
             }
         }
-        other => dispatch_single_value(runtime, other, session_id)
+        other => dispatch_single_value(runtime, other, &scope)
             .await
             .map(|resp| serde_json::to_value(resp).unwrap_or(Value::Null)),
     }
 }
 
-async fn dispatch_single_value(
+fn dispatch_single_value<'a>(
+    runtime: &'a McpRuntime,
+    val: Value,
+    scope: &'a RequestScope,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<JsonRpcResponse>> + Send + 'a>> {
+    Box::pin(dispatch_single_value_inner(runtime, val, scope))
+}
+
+async fn dispatch_single_value_inner(
     runtime: &McpRuntime,
     val: Value,
-    session_id: Option<&str>,
+    scope: &RequestScope,
 ) -> Option<JsonRpcResponse> {
     let fallback_id = val.get("id").filter(|v| !v.is_null()).cloned();
     let req: JsonRpcRequest = match serde_json::from_value(val) {
@@ -123,7 +177,14 @@ async fn dispatch_single_value(
         ));
     }
 
-    // Notifications carry no `id` and expect no response.
+    // `notifications/cancelled` carries no id: cancel the matching in-flight request
+    // immediately so polling loops, downloads, and batches abort without waiting.
+    if req.method == "notifications/cancelled" {
+        handle_cancelled_notification(runtime, req.params.as_ref());
+        return None;
+    }
+
+    // Other notifications carry no `id` and expect no response.
     if req.id.is_none() && req.method.starts_with("notifications/") {
         return None;
     }
@@ -133,12 +194,30 @@ async fn dispatch_single_value(
         "initialize" => handle_initialize(id, req.params.as_ref()),
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": all_tool_definitions() })),
-        "tools/call" => handle_tools_call(runtime, id, req.params, session_id).await,
+        "tools/call" => handle_tools_call(runtime, id, req.params, scope).await,
         "resources/list" => JsonRpcResponse::ok(id, json!({ "resources": list_resources() })),
-        "resources/read" => handle_resources_read(runtime, id, req.params, session_id).await,
+        "resources/read" => {
+            handle_resources_read(runtime, id, req.params, scope.session_id.as_deref()).await
+        }
         other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
     };
     Some(resp)
+}
+
+/// Cancels the in-flight request identified by `params.requestId` (number or string).
+fn handle_cancelled_notification(runtime: &McpRuntime, params: Option<&Value>) {
+    let Some(params) = params else {
+        return;
+    };
+    let Some(request_id) = params.get("requestId") else {
+        return;
+    };
+    let Some(key) = request_id_key(request_id) else {
+        return;
+    };
+    if let Some(token) = runtime.in_flight.lock().get(&key).cloned() {
+        token.cancel();
+    }
 }
 
 fn handle_initialize(id: Option<Value>, params: Option<&Value>) -> JsonRpcResponse {
@@ -170,7 +249,7 @@ async fn handle_tools_call(
     runtime: &McpRuntime,
     id: Option<Value>,
     params: Option<Value>,
-    session_id: Option<&str>,
+    scope: &RequestScope,
 ) -> JsonRpcResponse {
     let Some(params) = params else {
         return JsonRpcResponse::err(id, -32602, "missing params for tools/call");
@@ -183,10 +262,51 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    match runtime
-        .call_tool_output_in_session(session_id, name, args)
-        .await
-    {
+    // Register the request's cancellation token BEFORE any await so an immediately
+    // following `notifications/cancelled` can never race ahead of the registration.
+    let request_key = id.as_ref().and_then(request_id_key);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if let Some(key) = &request_key {
+        runtime.in_flight.lock().insert(key.clone(), cancel.clone());
+    }
+
+    let progress: Option<ProgressReporter> = params
+        .get("_meta")
+        .and_then(|meta| meta.get("progressToken"))
+        .cloned()
+        .and_then(|token| {
+            let sink = scope.progress_sink.clone()?;
+            Some(
+                Arc::new(move |progress: u64, total: Option<u64>, message: &str| {
+                    let mut params = json!({
+                        "progressToken": token,
+                        "progress": progress,
+                        "message": message
+                    });
+                    if let Some(total) = total {
+                        params["total"] = json!(total);
+                    }
+                    sink(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": params
+                    }));
+                }) as ProgressReporter,
+            )
+        });
+
+    let ctx = CallContext {
+        cancel: Some(cancel),
+        progress,
+    };
+    let outcome = runtime
+        .call_tool_output_with_context(scope.session_id.as_deref(), name, args, &ctx)
+        .await;
+    if let Some(key) = &request_key {
+        runtime.in_flight.lock().remove(key);
+    }
+
+    match outcome {
         Ok(output) => {
             let is_err = output
                 .structured
