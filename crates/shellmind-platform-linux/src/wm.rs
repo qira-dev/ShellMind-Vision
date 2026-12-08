@@ -86,6 +86,17 @@ pub async fn focused_window(session: &LinuxSession) -> Result<Option<WindowInfo>
     Ok(wins.into_iter().find(|w| w.focused))
 }
 
+/// Validates that `window_id` is a strict Hyprland hex window address (`0x[0-9a-fA-F]+`),
+/// rejecting `x11:`-prefixed IDs, whitespace, commas, and IPC dispatcher injection tokens.
+fn parse_hyprland_address(window_id: &str) -> Option<&str> {
+    let hex = window_id.strip_prefix("0x")?;
+    if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(window_id)
+    } else {
+        None
+    }
+}
+
 pub async fn activate_window(session: &LinuxSession, window_id: &str) -> Result<()> {
     if let Some(gid) = parse_gnome_id(window_id) {
         return gnome_ext_activate(session, gid).await;
@@ -101,10 +112,10 @@ pub async fn activate_window(session: &LinuxSession, window_id: &str) -> Result<
     }
     // Check Hyprland BEFORE bare `0x...` XID parsing so Hyprland window addresses are not
     // misrouted to XWayland X11 ClientMessages.
-    if !window_id.starts_with("x11:")
+    if let Some(addr) = parse_hyprland_address(window_id)
         && let Some(sock) = &session.hyprland_socket
     {
-        let cmd = format!("dispatch focuswindow address:{window_id}");
+        let cmd = format!("dispatch focuswindow address:{addr}");
         return hyprland_dispatch(sock, &cmd).await;
     }
     if let Some(xid) = parse_xid(window_id)
@@ -135,9 +146,11 @@ pub async fn move_window(session: &LinuxSession, window_id: &str, x: f64, y: f64
         );
         return sway_run_command(sock, &cmd).await;
     }
-    if let Some(sock) = &session.hyprland_socket {
+    if let Some(addr) = parse_hyprland_address(window_id)
+        && let Some(sock) = &session.hyprland_socket
+    {
         let cmd = format!(
-            "dispatch movewindowpixel exact {} {},address:{window_id}",
+            "dispatch movewindowpixel exact {} {},address:{addr}",
             x.round() as i32,
             y.round() as i32
         );
@@ -187,9 +200,11 @@ pub async fn resize_window(
         );
         return sway_run_command(sock, &cmd).await;
     }
-    if let Some(sock) = &session.hyprland_socket {
+    if let Some(addr) = parse_hyprland_address(window_id)
+        && let Some(sock) = &session.hyprland_socket
+    {
         let cmd = format!(
-            "dispatch resizewindowpixel exact {} {},address:{window_id}",
+            "dispatch resizewindowpixel exact {} {},address:{addr}",
             width.round() as i32,
             height.round() as i32
         );
@@ -225,10 +240,10 @@ pub async fn close_window(session: &LinuxSession, window_id: &str) -> Result<()>
         let cmd = format!("[con_id={con_id}] kill");
         return sway_run_command(sock, &cmd).await;
     }
-    if !window_id.starts_with("x11:")
+    if let Some(addr) = parse_hyprland_address(window_id)
         && let Some(sock) = &session.hyprland_socket
     {
-        let cmd = format!("dispatch closewindow address:{window_id}");
+        let cmd = format!("dispatch closewindow address:{addr}");
         return hyprland_dispatch(sock, &cmd).await;
     }
     if let Some(xid) = parse_xid(window_id)

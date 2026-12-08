@@ -110,7 +110,9 @@ impl NativeOcrEngine for WinRtOcrEngine {
                 VisionError::OcrEngineFailed(format!("WinRT OCR thread spawn failed: {e}"))
             })?;
 
-        rx.await
+        tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+            .await
+            .map_err(|_| VisionError::OcrEngineFailed("WinRT OCR timed out after 30s".into()))?
             .map_err(|e| VisionError::OcrEngineFailed(format!("WinRT OCR channel failed: {e}")))?
     }
 }

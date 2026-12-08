@@ -158,6 +158,7 @@ async fn dispatch_single_value_inner(
     val: Value,
     scope: &RequestScope,
 ) -> Option<JsonRpcResponse> {
+    let has_id_member = val.as_object().is_some_and(|obj| obj.contains_key("id"));
     let fallback_id = val.get("id").filter(|v| !v.is_null()).cloned();
     let req: JsonRpcRequest = match serde_json::from_value(val) {
         Ok(r) => r,
@@ -180,12 +181,13 @@ async fn dispatch_single_value_inner(
     // `notifications/cancelled` carries no id: cancel the matching in-flight request
     // immediately so polling loops, downloads, and batches abort without waiting.
     if req.method == "notifications/cancelled" {
-        handle_cancelled_notification(runtime, req.params.as_ref());
+        handle_cancelled_notification(runtime, scope.session_id.as_deref(), req.params.as_ref());
         return None;
     }
 
-    // Other notifications carry no `id` and expect no response.
-    if req.id.is_none() && req.method.starts_with("notifications/") {
+    // Per JSON-RPC 2.0 Section 4.1, any message omitting the `id` member is a Notification
+    // and MUST NOT receive a response.
+    if !has_id_member {
         return None;
     }
 
@@ -204,8 +206,12 @@ async fn dispatch_single_value_inner(
     Some(resp)
 }
 
-/// Cancels the in-flight request identified by `params.requestId` (number or string).
-fn handle_cancelled_notification(runtime: &McpRuntime, params: Option<&Value>) {
+/// Cancels the in-flight request identified by `(session_id, params.requestId)`.
+fn handle_cancelled_notification(
+    runtime: &McpRuntime,
+    session_id: Option<&str>,
+    params: Option<&Value>,
+) {
     let Some(params) = params else {
         return;
     };
@@ -215,7 +221,8 @@ fn handle_cancelled_notification(runtime: &McpRuntime, params: Option<&Value>) {
     let Some(key) = request_id_key(request_id) else {
         return;
     };
-    if let Some(token) = runtime.in_flight.lock().get(&key).cloned() {
+    let scoped_key = (session_id.map(str::to_string), key);
+    if let Some(token) = runtime.in_flight.lock().get(&scoped_key).cloned() {
         token.cancel();
     }
 }
@@ -264,7 +271,10 @@ async fn handle_tools_call(
 
     // Register the request's cancellation token BEFORE any await so an immediately
     // following `notifications/cancelled` can never race ahead of the registration.
-    let request_key = id.as_ref().and_then(request_id_key);
+    let request_key = id
+        .as_ref()
+        .and_then(request_id_key)
+        .map(|k| (scope.session_id.clone(), k));
     let cancel = tokio_util::sync::CancellationToken::new();
     if let Some(key) = &request_key {
         runtime.in_flight.lock().insert(key.clone(), cancel.clone());

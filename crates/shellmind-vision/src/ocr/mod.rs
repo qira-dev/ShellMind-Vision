@@ -78,12 +78,15 @@ impl OcrRouter {
         })
     }
 
-    async fn run_onnx(&self, frame: &CapturedFrame) -> Result<Vec<OcrBlock>> {
+    async fn run_onnx(&self, frame: &CapturedFrame, languages: &[String]) -> Result<Vec<OcrBlock>> {
         let engine = self.onnx.clone();
         let frame_clone = frame.clone();
-        tokio::task::spawn_blocking(move || engine.recognize_blocking(&frame_clone))
-            .await
-            .map_err(|e| VisionError::OcrEngineFailed(format!("ONNX OCR task join failed: {e}")))?
+        let langs = languages.to_vec();
+        tokio::task::spawn_blocking(move || {
+            engine.recognize_blocking_for_languages(&frame_clone, &langs)
+        })
+        .await
+        .map_err(|e| VisionError::OcrEngineFailed(format!("ONNX OCR task join failed: {e}")))?
     }
 
     /// Executes OCR on an in-memory `CapturedFrame` using the script-aware routing contract.
@@ -124,7 +127,12 @@ impl OcrRouter {
                 })
             }
             OcrEngineKind::Onnx => {
-                let blocks = self.run_onnx(frame).await?;
+                if !self.onnx.covers_languages(&langs) {
+                    return Err(VisionError::OcrEngineFailed(format!(
+                        "installed ONNX PP-OCR dictionary does not cover requested languages {langs:?}"
+                    )));
+                }
+                let blocks = self.run_onnx(frame, &langs).await?;
                 Ok(OcrOutcome {
                     engine_used: OcrEngineKind::Onnx,
                     engine_name: "onnx-ppocr".into(),
@@ -169,7 +177,7 @@ impl OcrRouter {
                 // Tier 2: Dynamically loaded ONNX PP-OCR ONLY when installed AND its dictionary
                 // covers every requested script (never drops Bengali/Indic on English-only models!).
                 if self.onnx.is_ready() && self.onnx.covers_languages(&langs) {
-                    match self.run_onnx(frame).await {
+                    match self.run_onnx(frame, &langs).await {
                         Ok(blocks) => {
                             return Ok(OcrOutcome {
                                 engine_used: OcrEngineKind::Onnx,

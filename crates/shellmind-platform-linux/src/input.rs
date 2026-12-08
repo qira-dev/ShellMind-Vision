@@ -520,11 +520,16 @@ async fn wayland_type_text(
         return Ok(());
     }
 
-    let prev = tokio::task::spawn_blocking(|| crate::clipboard::read_text_opt(1024 * 1024))
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .flatten();
+    let display_for_probe = session.x11_display.clone();
+    let prev = tokio::task::spawn_blocking(move || {
+        if crate::clipboard::clipboard_has_concealed_marker(display_for_probe.as_deref()) {
+            return None;
+        }
+        crate::clipboard::read_text_opt(1024 * 1024).ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
 
     let owned = text.to_string();
     tokio::task::spawn_blocking(move || crate::clipboard::write_text(&owned))
@@ -547,11 +552,10 @@ async fn wayland_type_text(
     };
     let res = press_key(session, portal, &chord).await;
 
-    // Give Wayland/Electron/GTK apps time to consume the selection before restoring.
+    // Give Wayland/Electron/GTK apps time to consume the selection before restoring or clearing.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    if let Some(old) = prev {
-        let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&old)).await;
-    }
+    let restore = prev.unwrap_or_default();
+    let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&restore)).await;
     res
 }
 
@@ -569,13 +573,18 @@ pub async fn type_text(
     }
 
     // X11: safe clipboard-paste path preserves 100% lossless Unicode (Bengali/CJK/Emoji) via a
-    // process-lifetime clipboard handle, avoids clobbering non-text clipboard contents, and
-    // waits for async target paste completion before restoring prior plain-text clipboard data.
-    let prev = tokio::task::spawn_blocking(|| crate::clipboard::read_text_opt(256 * 1024))
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .flatten();
+    // process-lifetime clipboard handle, avoids stripping password-manager concealment markers,
+    // and clears or restores clipboard contents after target paste completion.
+    let display_for_probe = session.x11_display.clone();
+    let prev = tokio::task::spawn_blocking(move || {
+        if crate::clipboard::clipboard_has_concealed_marker(display_for_probe.as_deref()) {
+            return None;
+        }
+        crate::clipboard::read_text_opt(256 * 1024).ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
 
     let owned = text.to_string();
     tokio::task::spawn_blocking(move || crate::clipboard::write_text(&owned))
@@ -599,11 +608,10 @@ pub async fn type_text(
     };
     let res = press_key(session, portal, &chord).await;
 
-    if let Some(old) = prev {
-        // Give Wayland/Electron/GTK apps time to finish reading the selection before restoring.
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&old)).await;
-    }
+    // Give Wayland/Electron/GTK apps time to finish reading the selection before restoring/clearing.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let restore = prev.unwrap_or_default();
+    let _ = tokio::task::spawn_blocking(move || crate::clipboard::write_text(&restore)).await;
     res
 }
 

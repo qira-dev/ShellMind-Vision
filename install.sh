@@ -24,12 +24,12 @@ TARGET="${ARCH_TAG}-${OS_TAG}"
 
 if [ "$VERSION" = "latest" ]; then
   # Resolve via web redirect first (avoids unauthenticated GitHub REST API 403 rate limits).
-  VERSION="$(curl -fsSI "https://github.com/${REPO}/releases/latest" \
+  VERSION="$(curl -fsSI --proto '=https' --tlsv1.2 "https://github.com/${REPO}/releases/latest" \
     | tr -d '\r' \
     | sed -n 's|^[Ll]ocation: .*/releases/tag/\([^/?#]*\).*|\1|p' \
     | head -n1)"
   if [ -z "$VERSION" ]; then
-    VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+    VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/${REPO}/releases/latest" \
       | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' \
       | head -n1)"
   fi
@@ -47,8 +47,8 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading ${ARCHIVE}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "Verifying SHA-256 checksum..."
 SUM_LINE="$(awk -v target="${ARCHIVE}" '$2 == target || $2 == "*" target { print; exit }' "${TMP_DIR}/SHA256SUMS.txt")"

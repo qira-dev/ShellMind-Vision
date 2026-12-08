@@ -53,7 +53,7 @@ const AUTO_FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
 /// Rate-limit window for mutating tool calls.
 const MUTATION_RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Tools that mutate desktop state and are subject to the kill-switch, rate limiter, and audit.
-pub const MUTATING_TOOLS: [&str; 13] = [
+pub const MUTATING_TOOLS: [&str; 14] = [
     "act",
     "fill",
     "click",
@@ -62,6 +62,7 @@ pub const MUTATING_TOOLS: [&str; 13] = [
     "type_text",
     "press_key",
     "launch_app",
+    "activate_window",
     "close_window",
     "move_window",
     "resize_window",
@@ -97,6 +98,9 @@ fn is_chromium_or_electron_app(app_id: &str) -> bool {
     .any(|needle| app.contains(needle))
 }
 
+/// Session-scoped cancellation key `(session_id, jsonrpc_request_id)`.
+pub type InFlightKey = (Option<String>, String);
+
 /// Shared runtime state connecting MCP JSON-RPC calls to the native `PlatformBackend`,
 /// `@eN` `RefRegistry`, `SafetyPolicy`, `OcrRouter`, and bounded caches.
 pub struct McpRuntime {
@@ -115,9 +119,11 @@ pub struct McpRuntime {
     pub input_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Sliding 1-second window of mutating-call instants enforcing `SafetyPolicy::max_actions_per_sec`.
     mutation_times: Arc<parking_lot::Mutex<std::collections::VecDeque<Instant>>>,
-    /// In-flight JSON-RPC request id -> cancellation token for `notifications/cancelled`.
+    /// In-flight `(session_id, request_id)` -> cancellation token for `notifications/cancelled`.
     pub in_flight: Arc<
-        parking_lot::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+        parking_lot::Mutex<
+            std::collections::HashMap<InFlightKey, tokio_util::sync::CancellationToken>,
+        >,
     >,
     /// Redacted daily-rotating audit trail for mutating tool calls.
     pub audit: shellmind_core::AuditLogger,
@@ -521,7 +527,14 @@ impl McpRuntime {
             "find_text_in_image" => self.handle_find_text_in_image(parse(args)?).await,
             "inspect_svg" => {
                 let a: InspectSvgArgs = parse(args)?;
-                let res = inspect_svg_file(Path::new(&a.file_path), a.include_shapes)?;
+                let path = std::path::PathBuf::from(a.file_path);
+                let include_shapes = a.include_shapes;
+                let res =
+                    tokio::task::spawn_blocking(move || inspect_svg_file(&path, include_shapes))
+                        .await
+                        .map_err(|e| {
+                            VisionError::Internal(format!("inspect_svg join failed: {e}"))
+                        })??;
                 Ok(json!({ "ok": true, "svg": res }))
             }
             "ensure_language" => self.handle_ensure_language(parse(args)?, ctx).await,
@@ -554,6 +567,17 @@ impl McpRuntime {
                     self.policy.check_app_allowed(&app.app_id, &app.name)?;
                 }
                 let timeout_ms = a.timeout_ms.clamp(250, MAX_LAUNCH_TIMEOUT_MS);
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "launch_app",
+                            "app_id": a.app_id,
+                            "timeout_ms": timeout_ms
+                        }
+                    }));
+                }
                 let window = self
                     .backend
                     .launcher()
@@ -566,12 +590,34 @@ impl McpRuntime {
             "activate_window" => {
                 let a: WindowIdArgs = parse(args)?;
                 self.authorize_window(Some(&a.window_id), false).await?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "activate_window",
+                            "window_id": a.window_id
+                        }
+                    }));
+                }
                 self.backend.windows().activate_window(&a.window_id).await?;
                 Ok(json!({ "ok": true, "window_id": a.window_id }))
             }
             "move_window" => {
                 let a: MoveWindowArgs = parse(args)?;
                 self.authorize_window(Some(&a.window_id), false).await?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "move_window",
+                            "window_id": a.window_id,
+                            "x": a.x,
+                            "y": a.y
+                        }
+                    }));
+                }
                 self.backend
                     .windows()
                     .move_window(&a.window_id, a.x, a.y)
@@ -581,6 +627,18 @@ impl McpRuntime {
             "resize_window" => {
                 let a: ResizeWindowArgs = parse(args)?;
                 self.authorize_window(Some(&a.window_id), false).await?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "resize_window",
+                            "window_id": a.window_id,
+                            "width": a.width,
+                            "height": a.height
+                        }
+                    }));
+                }
                 self.backend
                     .windows()
                     .resize_window(&a.window_id, a.width, a.height)
@@ -600,6 +658,16 @@ impl McpRuntime {
                         "refusing to close OS desktop-shell process '{}' ({})",
                         win.app_id, win.title
                     )));
+                }
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "close_window",
+                            "window_id": a.window_id
+                        }
+                    }));
                 }
                 self.backend.windows().close_window(&a.window_id).await?;
                 Ok(json!({ "ok": true, "window_id": a.window_id }))
@@ -704,7 +772,13 @@ impl McpRuntime {
                         .iter()
                         .map(|m| {
                             match m {
-                                Modifier::Mod => "mod",
+                                Modifier::Mod => {
+                                    if cfg!(target_os = "macos") {
+                                        "super"
+                                    } else {
+                                        "ctrl"
+                                    }
+                                }
                                 Modifier::Ctrl => "ctrl",
                                 Modifier::Shift => "shift",
                                 Modifier::Alt => "alt",
@@ -738,6 +812,16 @@ impl McpRuntime {
             // Category F
             "clipboard_write" => {
                 let a: ClipboardWriteArgs = parse(args)?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "clipboard_write",
+                            "text_chars": a.text.chars().count()
+                        }
+                    }));
+                }
                 self.backend.clipboard().write_text(&a.text).await?;
                 Ok(json!({ "ok": true }))
             }
@@ -770,7 +854,25 @@ impl McpRuntime {
             }
             "a11y_invoke_node" => {
                 let a: A11yInvokeNodeArgs = parse(args)?;
+                if a.pid == 0 {
+                    return Err(VisionError::InvalidInput(
+                        "a11y_invoke_node requires a non-zero pid".into(),
+                    ));
+                }
                 self.authorize_pid(a.pid).await?;
+                let action = parse_a11y_action(&a.action, a.value)?;
+                if a.dry_run {
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "would_execute": {
+                            "kind": "a11y_invoke_node",
+                            "handle_id": a.handle_id,
+                            "pid": a.pid,
+                            "action": a.action
+                        }
+                    }));
+                }
                 let id_space = infer_id_space(&a.handle_id);
                 let handle = NativeHandle {
                     id_space,
@@ -783,7 +885,6 @@ impl McpRuntime {
                     expected_role: a.expect_role,
                     pid: Some(a.pid),
                 };
-                let action = parse_a11y_action(&a.action, a.value)?;
                 self.backend
                     .a11y()
                     .invoke_node(&handle, &fp, action)
@@ -938,6 +1039,41 @@ impl McpRuntime {
         Ok(())
     }
 
+    /// Re-verifies that the snapshot's target window still exists, is not minimized, and has
+    /// not moved/resized by more than 4 px before dispatching a hardware coordinate fallback.
+    async fn verify_window_geometry_for_hardware(
+        &self,
+        prev_snap: Option<&UiSnapshot>,
+    ) -> Result<()> {
+        let Some(orig_win) = prev_snap.and_then(|s| s.window.as_ref()) else {
+            return Ok(());
+        };
+        let windows = self.backend.windows().list_windows().await?;
+        let Some(live) = windows.iter().find(|w| w.window_id == orig_win.window_id) else {
+            return Err(VisionError::StaleElementRef(format!(
+                "target window '{}' closed before hardware fallback",
+                orig_win.window_id
+            )));
+        };
+        if live.minimized {
+            return Err(VisionError::StaleElementRef(format!(
+                "target window '{}' was minimized before hardware fallback",
+                orig_win.window_id
+            )));
+        }
+        let drift = (live.bounds.x - orig_win.bounds.x).abs()
+            + (live.bounds.y - orig_win.bounds.y).abs()
+            + (live.bounds.width - orig_win.bounds.width).abs()
+            + (live.bounds.height - orig_win.bounds.height).abs();
+        if drift > 4.0 {
+            return Err(VisionError::StaleElementRef(format!(
+                "target window '{}' moved/resized ({drift:.1}px) before hardware fallback",
+                orig_win.window_id
+            )));
+        }
+        Ok(())
+    }
+
     async fn authorize_capture_target(&self, target: &CaptureTarget) -> Result<Option<WindowInfo>> {
         match target {
             CaptureTarget::Window { window_id } => {
@@ -999,6 +1135,7 @@ impl McpRuntime {
                 win.window_id, win.app_id, caps.display_server
             )));
         }
+        self.gate_mutating_call()?;
         self.backend
             .windows()
             .activate_window(&win.window_id)
@@ -1485,10 +1622,34 @@ impl McpRuntime {
                     .await?
             {
                 let center = win.bounds.center();
-                {
+                self.gate_mutating_call()?;
+                self.authorize_point(center).await?;
+                let scroll_res = {
                     let _input_lock = self.input_mutex.lock().await;
-                    self.backend.input().scroll(center, 0.0, 4.0).await?;
+                    self.backend.input().scroll(center, 0.0, 4.0).await
+                };
+                match &scroll_res {
+                    Ok(()) => {
+                        let ok_val = json!({ "ok": true, "window_id": win.window_id });
+                        self.audit_mutating_call(
+                            session_id,
+                            "wait_for_scroll",
+                            None,
+                            Some(&ok_val),
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        self.audit_mutating_call(
+                            session_id,
+                            "wait_for_scroll",
+                            None,
+                            None,
+                            Some(err),
+                        );
+                    }
                 }
+                scroll_res?;
                 scrolls_done += 1;
             }
             sleep_or_cancel(poll, ctx).await?;
@@ -1585,6 +1746,8 @@ impl McpRuntime {
         }
 
         if !used_background {
+            self.verify_window_geometry_for_hardware(prev_snap.as_ref())
+                .await?;
             let pt = entry.element.logical_center;
             self.authorize_point(pt).await?;
             // Hold the global input lock only around the hardware gesture and release it
@@ -1706,6 +1869,8 @@ impl McpRuntime {
         }
 
         if !used_background {
+            self.verify_window_geometry_for_hardware(prev_snap.as_ref())
+                .await?;
             let pt = entry.element.logical_center;
             self.authorize_point(pt).await?;
             // Hold the global input lock only around click/select-all/type and release it
@@ -1815,13 +1980,19 @@ impl McpRuntime {
             }
 
             // Simulation mode forces every nested mutating step to validate without executing.
-            let mut step_args = step.args;
+            let mut step_args = if dry_run && step.args.is_null() {
+                json!({})
+            } else {
+                step.args
+            };
             if dry_run && let Some(object) = step_args.as_object_mut() {
                 object.insert("dry_run".to_string(), json!(true));
             }
 
-            match Box::pin(self.call_tool_output_in_session(session_id, &step.tool, step_args))
-                .await
+            match Box::pin(
+                self.call_tool_output_with_context(session_id, &step.tool, step_args, ctx),
+            )
+            .await
             {
                 Ok(output) => {
                     images.extend(output.images);

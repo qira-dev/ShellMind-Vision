@@ -71,10 +71,16 @@ impl TesseractFallback {
             .await
             .map_err(|_| VisionError::OcrEngineFailed("OCR worker pool closed".into()))?;
 
-        let rgba = frame_to_rgba(frame)?;
-        let prep = preprocess_for_tesseract(&rgba);
-        let gray_rgba = image::DynamicImage::ImageLuma8(prep.gray).to_rgba8();
-        let png_bytes = encode_rgba(&gray_rgba, ImageFormat::Png)?;
+        let frame_clone = frame.clone();
+        let (prep, png_bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let rgba = frame_to_rgba(&frame_clone)?;
+            let prep = preprocess_for_tesseract(&rgba);
+            let gray_rgba = image::DynamicImage::ImageLuma8(prep.gray.clone()).to_rgba8();
+            let png_bytes = encode_rgba(&gray_rgba, ImageFormat::Png)?;
+            Ok((prep, png_bytes))
+        })
+        .await
+        .map_err(|e| VisionError::OcrEngineFailed(format!("tesseract preprocess join: {e}")))??;
 
         let lang_arg = languages.join("+");
         let mut cmd = Command::new("tesseract");

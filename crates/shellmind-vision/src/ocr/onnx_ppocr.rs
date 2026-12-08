@@ -46,6 +46,7 @@ pub struct OnnxEngineStatus {
 }
 
 struct LoadedPpOcr {
+    model_dir: PathBuf,
     det: Session,
     rec: Session,
     keys: Vec<String>,
@@ -78,10 +79,43 @@ impl OnnxPpOcrEngine {
         self.paths.models_dir().join("onnx_ppocr")
     }
 
-    /// Inspects whether both the ONNX Runtime shared library and PP-OCR models are installed.
+    /// Resolves the best installed ONNX PP-OCR model directory for `languages`:
+    /// prefers a matching `--script <pack>` subdirectory via [`super::models::select_script_pack`],
+    /// then falls back to the flat `models/onnx_ppocr/` directory.
+    pub fn resolve_model_dir(&self, languages: &[String]) -> PathBuf {
+        if let Some(pack) = super::models::select_script_pack(&self.paths.models_dir(), languages) {
+            let candidate = self.models_subdir().join(pack.dir_name());
+            if candidate.join("det.onnx").is_file()
+                && candidate.join("rec.onnx").is_file()
+                && candidate.join("keys.txt").is_file()
+            {
+                return candidate;
+            }
+        }
+        self.models_subdir()
+    }
+
+    /// Inspects whether both the ONNX Runtime shared library and PP-OCR models are installed
+    /// (checking both flat `onnx_ppocr/` and any installed `--script <pack>` subdirectory).
     pub fn status(&self) -> OnnxEngineStatus {
         let runtime_path = find_onnx_runtime_dylib(&self.paths.onnx_runtime_dir());
-        let model_dir = self.models_subdir();
+        let flat_dir = self.models_subdir();
+        let flat_complete = flat_dir.join("det.onnx").is_file()
+            && flat_dir.join("rec.onnx").is_file()
+            && flat_dir.join("keys.txt").is_file();
+        let model_dir = if flat_complete {
+            flat_dir
+        } else {
+            super::models::pinned_script_packs()
+                .iter()
+                .map(|p| self.models_subdir().join(p.script.dir_name()))
+                .find(|dir| {
+                    dir.join("det.onnx").is_file()
+                        && dir.join("rec.onnx").is_file()
+                        && dir.join("keys.txt").is_file()
+                })
+                .unwrap_or(flat_dir)
+        };
         let det_present = model_dir.join("det.onnx").is_file();
         let rec_present = model_dir.join("rec.onnx").is_file();
         let keys_present = model_dir.join("keys.txt").is_file();
@@ -101,19 +135,20 @@ impl OnnxPpOcrEngine {
         self.status().ready
     }
 
-    /// Returns true only when the installed PP-OCR `keys.txt` dictionary actually covers the
+    /// Returns true only when the resolved PP-OCR `keys.txt` dictionary actually covers the
     /// script of every requested language (prevents English PP-OCR from silently dropping Bengali/Indic!).
     pub fn covers_languages(&self, languages: &[String]) -> bool {
-        let keys_path = self.models_subdir().join("keys.txt");
+        let keys_path = self.resolve_model_dir(languages).join("keys.txt");
         let Ok(content) = fs::read_to_string(&keys_path) else {
             return false;
         };
         keys_cover_languages(&content, languages)
     }
 
-    fn ensure_loaded(&self) -> Result<()> {
+    fn ensure_loaded_for(&self, languages: &[String]) -> Result<()> {
+        let model_dir = self.resolve_model_dir(languages);
         let mut guard = self.loaded.lock();
-        if guard.is_some() {
+        if guard.as_ref().is_some_and(|l| l.model_dir == model_dir) {
             return Ok(());
         }
 
@@ -125,7 +160,6 @@ impl OnnxPpOcrEngine {
                 ))
             })?;
 
-        let model_dir = self.models_subdir();
         let det_path = model_dir.join("det.onnx");
         let rec_path = model_dir.join("rec.onnx");
         let keys_path = model_dir.join("keys.txt");
@@ -207,13 +241,27 @@ impl OnnxPpOcrEngine {
             )));
         }
 
-        *guard = Some(LoadedPpOcr { det, rec, keys });
+        *guard = Some(LoadedPpOcr {
+            model_dir,
+            det,
+            rec,
+            keys,
+        });
         Ok(())
     }
 
     /// Runs DBNet detection + SVTR/CRNN recognition on an in-memory [`CapturedFrame`].
     pub fn recognize_blocking(&self, frame: &CapturedFrame) -> Result<Vec<OcrBlock>> {
-        self.ensure_loaded()?;
+        self.recognize_blocking_for_languages(frame, &["eng".to_string()])
+    }
+
+    /// Runs DBNet detection + SVTR/CRNN recognition using the script-matched ONNX pack for `languages`.
+    pub fn recognize_blocking_for_languages(
+        &self,
+        frame: &CapturedFrame,
+        languages: &[String],
+    ) -> Result<Vec<OcrBlock>> {
+        self.ensure_loaded_for(languages)?;
 
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
             frame.width,
@@ -253,11 +301,17 @@ impl OnnxPpOcrEngine {
         }
         let map_h = shape[shape.len() - 2];
         let map_w = shape[shape.len() - 1];
+        let needed = map_h.saturating_mul(map_w);
         let flat: Vec<f32> = prob_view.iter().copied().collect();
-        let prob_2d =
-            ArrayView2::from_shape((map_h, map_w), &flat[..map_h * map_w]).map_err(|e| {
-                VisionError::OcrEngineFailed(format!("DBNet probability map reshape failed: {e}"))
-            })?;
+        if needed == 0 || flat.len() < needed {
+            return Err(VisionError::OcrEngineFailed(format!(
+                "DBNet output too small for shape {shape:?}: got {} floats, need {needed}",
+                flat.len()
+            )));
+        }
+        let prob_2d = ArrayView2::from_shape((map_h, map_w), &flat[..needed]).map_err(|e| {
+            VisionError::OcrEngineFailed(format!("DBNet probability map reshape failed: {e}"))
+        })?;
         drop(det_outputs);
 
         let boxes = extract_dbnet_boxes(
@@ -305,12 +359,15 @@ impl OnnxPpOcrEngine {
             }
             let timesteps = rshape[rshape.len() - 2];
             let classes = rshape[rshape.len() - 1];
+            let rneeded = timesteps.saturating_mul(classes);
             let rflat: Vec<f32> = logits.iter().copied().collect();
+            if rneeded == 0 || rflat.len() < rneeded {
+                continue;
+            }
             let seq_2d =
-                ArrayView2::from_shape((timesteps, classes), &rflat[..timesteps * classes])
-                    .map_err(|e| {
-                        VisionError::OcrEngineFailed(format!("PP-OCR logits reshape failed: {e}"))
-                    })?;
+                ArrayView2::from_shape((timesteps, classes), &rflat[..rneeded]).map_err(|e| {
+                    VisionError::OcrEngineFailed(format!("PP-OCR logits reshape failed: {e}"))
+                })?;
 
             let (text, confidence) = ctc_greedy_decode(&seq_2d, &state.keys);
             let trimmed = text.trim();

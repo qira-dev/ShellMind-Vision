@@ -140,6 +140,8 @@ pub async fn walk_a11y_tree(
         max_nodes: options.max_nodes.min(100_000),
         deadline,
         per_call,
+        visited: std::collections::HashSet::new(),
+        pid_cache: std::collections::HashMap::new(),
     };
 
     let root = walk_recursive(&conn, &start_dest, &start_path, 0, &mut state).await;
@@ -241,6 +243,8 @@ struct WalkState {
     max_nodes: usize,
     deadline: Instant,
     per_call: Duration,
+    visited: std::collections::HashSet<(String, String)>,
+    pid_cache: std::collections::HashMap<String, u32>,
 }
 
 fn walk_recursive<'a>(
@@ -252,10 +256,12 @@ fn walk_recursive<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = A11yNode> + Send + 'a>> {
     Box::pin(async move {
         state.node_count += 1;
+        state.visited.insert((dest.to_string(), path.to_string()));
         // Parallel per-node property fetch: name/role/states/extents/pid are independent
         // D-Bus round-trips, so issuing them concurrently cuts per-node latency ~4-5x.
         // role depends on states.editable, so role resolution stays sequenced behind states.
         let within_deadline = Instant::now() < state.deadline;
+        let cached_pid = state.pid_cache.get(dest).copied();
         let name_fut = get_name(conn, dest, path, state.per_call);
         let states_fut = get_state_flags(conn, dest, path, state.per_call);
         let extents_fut = async {
@@ -266,7 +272,9 @@ fn walk_recursive<'a>(
             }
         };
         let pid_fut = async {
-            if within_deadline {
+            if let Some(p) = cached_pid {
+                p
+            } else if within_deadline {
                 get_bus_pid(conn, dest, state.per_call).await.unwrap_or(0)
             } else {
                 0
@@ -274,6 +282,9 @@ fn walk_recursive<'a>(
         };
         let (name_opt, states_and_iconified, bounds, pid) =
             tokio::join!(name_fut, states_fut, extents_fut, pid_fut);
+        if cached_pid.is_none() && pid > 0 {
+            state.pid_cache.insert(dest.to_string(), pid);
+        }
         let name = name_opt.unwrap_or_default();
         if !within_deadline {
             state.timed_out = true;
@@ -305,6 +316,9 @@ fn walk_recursive<'a>(
                 match get_children(conn, dest, path, state.per_call).await {
                     Ok(child_refs) => {
                         for (c_dest, c_path) in child_refs {
+                            if state.visited.contains(&(c_dest.clone(), c_path.clone())) {
+                                continue;
+                            }
                             if Instant::now() >= state.deadline {
                                 state.timed_out = true;
                                 break;

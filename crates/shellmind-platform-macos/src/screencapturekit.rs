@@ -4,7 +4,8 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::AnyThread;
@@ -19,6 +20,14 @@ use shellmind_core::{Result, VisionError};
 
 /// Minimum macOS major version for `SCScreenshotManager`.
 const SCK_MIN_MAJOR_VERSION: isize = 14;
+/// Maximum time to wait for a ScreenCaptureKit completion handler before timing out.
+const SCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on decoded capture RGBA buffer size (256 MiB).
+const MAX_CAPTURE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+unsafe extern "C" {
+    fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
+}
 
 /// Returns true when the running OS exposes ScreenCaptureKit screenshot APIs (macOS 14+).
 pub fn sck_available() -> bool {
@@ -28,9 +37,13 @@ pub fn sck_available() -> bool {
         >= SCK_MIN_MAJOR_VERSION
 }
 
-/// Convert a raw `+1` retained CoreGraphics object pointer into an owned `CFRetained`.
+/// Retains a `+0` (borrowed) CoreGraphics completion-handler pointer into an owned `CFRetained`.
 fn take_cg_image(image: *mut CGImage) -> Option<CFRetained<CGImage>> {
-    std::ptr::NonNull::new(image).map(|ptr| unsafe { CFRetained::from_raw(ptr) })
+    std::ptr::NonNull::new(image).map(|ptr| unsafe {
+        // Completion-handler arguments follow Apple's +0 convention: retain before taking ownership.
+        let _ = CFRetain(ptr.as_ptr().cast());
+        CFRetained::from_raw(ptr)
+    })
 }
 
 /// Converts an SCK `CGImage` into an RGBA8 buffer using the image's own data provider.
@@ -58,13 +71,30 @@ pub(crate) fn cgimage_to_rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>)> {
     let bpr = CGImage::bytes_per_row(Some(image));
     let raw = data.byte_ptr();
     let total = usize::try_from(data.length()).unwrap_or(0);
+    let row_bytes_len = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| VisionError::PayloadTooLarge("SCK row byte width overflow".into()))?;
+    let expected_len = row_bytes_len
+        .checked_mul(height as usize)
+        .ok_or_else(|| VisionError::PayloadTooLarge("SCK RGBA buffer size overflow".into()))?;
+    if expected_len > MAX_CAPTURE_RGBA_BYTES {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "SCK RGBA buffer {expected_len} bytes exceeds {MAX_CAPTURE_RGBA_BYTES} byte cap"
+        )));
+    }
 
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut rgba = Vec::with_capacity(expected_len);
     for row in 0..(height as usize) {
-        let start = row.saturating_mul(bpr);
-        let end = start.saturating_add((width as usize).saturating_mul(4));
+        let start = row
+            .checked_mul(bpr)
+            .ok_or_else(|| VisionError::Internal("SCK stride offset overflow".into()))?;
+        let end = start
+            .checked_add(row_bytes_len)
+            .ok_or_else(|| VisionError::Internal("SCK row end overflow".into()))?;
         if end > total {
-            break;
+            return Err(VisionError::Internal(format!(
+                "SCK CGImage buffer truncated at row {row}: need {end} bytes, have {total}"
+            )));
         }
         // SAFETY: `raw..raw+total` is a valid CFData byte region; each row slice is inside it.
         let row_bytes = unsafe { std::slice::from_raw_parts(raw.add(start), end - start) };
@@ -74,6 +104,12 @@ pub(crate) fn cgimage_to_rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>)> {
             rgba.push(px[0]); // B
             rgba.push(255); // A
         }
+    }
+    if rgba.len() != expected_len {
+        return Err(VisionError::Internal(format!(
+            "SCK RGBA buffer length mismatch: got {}, expected {expected_len}",
+            rgba.len()
+        )));
     }
     Ok((width, height, rgba))
 }
@@ -93,9 +129,9 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
                 };
                 let _ = tx.send(Err(detail));
             } else {
-                // SAFETY: we receive a +1 retained SCShareableContent we consume.
+                // SAFETY: completion-handler arguments are +0 (borrowed); retain before sending across threads.
                 let retained =
-                    unsafe { Retained::from_raw(content) }.expect("non-null content pointer");
+                    unsafe { Retained::retain(content) }.expect("non-null content pointer");
                 let _ = tx.send(Ok(retained));
             }
         },
@@ -108,7 +144,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
                 &block,
             );
         }
-        match rx.recv() {
+        match rx.recv_timeout(SCK_TIMEOUT) {
             Ok(Ok(content)) => Ok(content),
             Ok(Err(e)) => Err(VisionError::PermissionDeniedScreenRecording {
                 message: format!("ScreenCaptureKit shareable-content enumeration failed: {e}"),
@@ -116,7 +152,10 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
                     "Grant Screen & System Audio Recording permission to this binary.".into(),
                 ),
             }),
-            Err(_) => Err(VisionError::Internal(
+            Err(RecvTimeoutError::Timeout) => Err(VisionError::Timeout(
+                "ScreenCaptureKit shareable-content timed out after 10s".into(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(VisionError::Internal(
                 "ScreenCaptureKit shareable-content channel closed".into(),
             )),
         }
@@ -199,13 +238,16 @@ fn capture_with_filter(
                 Some(&block),
             );
         }
-        match rx.recv() {
+        match rx.recv_timeout(SCK_TIMEOUT) {
             Ok(Ok(image)) => Ok(image),
             Ok(Err(e)) => Err(VisionError::PermissionDeniedScreenRecording {
                 message: format!("ScreenCaptureKit capture failed: {e}"),
                 hint: Some("Grant Screen & System Audio Recording permission, then retry.".into()),
             }),
-            Err(_) => Err(VisionError::Internal(
+            Err(RecvTimeoutError::Timeout) => Err(VisionError::Timeout(
+                "ScreenCaptureKit capture timed out after 10s".into(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(VisionError::Internal(
                 "ScreenCaptureKit completion channel closed before the capture finished".into(),
             )),
         }

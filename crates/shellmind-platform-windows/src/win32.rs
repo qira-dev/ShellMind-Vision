@@ -19,7 +19,9 @@ use shellmind_platform::{
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
@@ -120,6 +122,18 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
         unsafe {
             let (list, fg_hwnd) = &mut *(lparam.0 as *mut (Vec<WindowInfo>, HWND));
             if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cloaked = 0_u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
                 return BOOL(1);
             }
             let mut buf = [0_u16; 512];
@@ -703,15 +717,15 @@ pub fn drag(
         let cx = from.x + (to.x - from.x) * t;
         let cy = from.y + (to.y - from.y) * t;
         let (nx, ny) = to_virtual_desktop_abs(cx, cy, vx, vy, vw, vh);
-        let _ = send_inputs(&[mouse_input(
+        send_inputs(&[mouse_input(
             nx,
             ny,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        )]);
+        )])?;
         std::thread::sleep(delay);
     }
-    let _ = send_inputs(&[mouse_input(0, 0, 0, up_flag)]);
+    send_inputs(&[mouse_input(0, 0, 0, up_flag)])?;
     guard.track_mouse_up(held_btn);
     guard.release_all();
     Ok(())
@@ -956,7 +970,9 @@ fn collect_lnk_files(dir: &PathBuf, out: &mut Vec<AppInfo>) {
 }
 
 pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<WindowInfo> {
-    let apps = scan_start_menu_apps();
+    let apps = tokio::task::spawn_blocking(scan_start_menu_apps)
+        .await
+        .map_err(|e| VisionError::Internal(format!("scan_start_menu_apps join: {e}")))?;
     let entry = apps
         .into_iter()
         .find(|a| a.app_id.eq_ignore_ascii_case(app_id))
@@ -965,22 +981,28 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
         .executable
         .ok_or_else(|| VisionError::LaunchRefusedNotAllowlisted(app_id.into()))?;
 
-    let existing: std::collections::HashSet<String> = list_windows()
+    let existing: std::collections::HashSet<String> = tokio::task::spawn_blocking(list_windows)
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
         .unwrap_or_default()
         .into_iter()
         .map(|w| w.window_id)
         .collect();
 
-    tokio::process::Command::new("explorer.exe")
+    let mut child = tokio::process::Command::new("explorer.exe")
         .arg(&lnk)
         .spawn()
         .map_err(|e| VisionError::Internal(format!("failed launching '{}': {e}", entry.app_id)))?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms.clamp(500, 60_000));
     let app_lc = entry.app_id.to_ascii_lowercase();
     while start.elapsed() < deadline {
-        if let Ok(wins) = list_windows() {
+        if let Ok(Ok(wins)) = tokio::task::spawn_blocking(list_windows).await {
             if let Some(new_win) = wins
                 .iter()
                 .find(|w| !existing.contains(&w.window_id))

@@ -187,18 +187,24 @@ impl AppleVisionOcrEngine {
     }
 }
 
-/// No-op `CGDataProvider` release callback: the RGBA buffer outlives every CGImage built
-/// from it inside `recognize_in_pool` (the frame borrow spans the whole recognition call).
-unsafe extern "C-unwind" fn noop_provider_release(
-    _info: *mut std::ffi::c_void,
+/// Owned `CGDataProvider` release callback: reclaims the heap-allocated `Vec<u8>`
+/// once CoreGraphics / Vision / Metal releases the last reference to the `CGImage`.
+unsafe extern "C-unwind" fn release_owned_rgba_provider(
+    info: *mut std::ffi::c_void,
     _data: std::ptr::NonNull<std::ffi::c_void>,
     _size: usize,
 ) {
+    if !info.is_null() {
+        // SAFETY: `info` was created via `Box::into_raw(Box::new(Vec<u8>))` in `cgimage_handler_from_frame`.
+        unsafe {
+            drop(Box::from_raw(info.cast::<Vec<u8>>()));
+        }
+    }
 }
 
 impl AppleVisionOcrEngine {
-    /// Builds a `VNImageRequestHandler` over a zero-copy `CGImage` constructed directly
-    /// from the captured RGBA8 buffer (no PNG encode/decode roundtrip).
+    /// Builds a `VNImageRequestHandler` over a `CGImage` backed by an owned RGBA8 buffer
+    /// (no PNG encode/decode roundtrip, and lifetime-safe even if Vision/Metal retains the image).
     fn cgimage_handler_from_frame<'a>(
         frame: &'a CapturedFrame,
         options: &'a NSDictionary<VNImageOption, AnyObject>,
@@ -221,17 +227,27 @@ impl AppleVisionOcrEngine {
             )));
         }
         let bytes_per_row = (frame.width as usize) * 4;
-        // SAFETY: `frame.rgba` outlives the handler (the caller holds the frame borrow for
-        // the whole recognition call) and the no-op release callback never frees it.
-        let provider = unsafe {
+        let owned = Box::new(frame.rgba.clone());
+        let data_ptr = owned.as_ptr();
+        let data_len = owned.len();
+        let info_ptr = Box::into_raw(owned).cast::<std::ffi::c_void>();
+        // SAFETY: `owned` stays pinned on the heap until `release_owned_rgba_provider` frees it;
+        // if `CGDataProvider::with_data` returns `None`, we immediately reclaim `info_ptr` below.
+        let Some(provider) = (unsafe {
             CGDataProvider::with_data(
-                std::ptr::null_mut(),
-                frame.rgba.as_ptr().cast(),
-                frame.rgba.len(),
-                Some(noop_provider_release),
+                info_ptr,
+                data_ptr.cast(),
+                data_len,
+                Some(release_owned_rgba_provider),
             )
-        }
-        .ok_or_else(|| VisionError::Internal("CGDataProvider creation failed".into()))?;
+        }) else {
+            unsafe {
+                drop(Box::from_raw(info_ptr.cast::<Vec<u8>>()));
+            }
+            return Err(VisionError::Internal(
+                "CGDataProvider creation failed".into(),
+            ));
+        };
         let color_space =
             CGColorSpace::with_name(unsafe { Some(objc2_core_graphics::kCGColorSpaceSRGB) })
                 .ok_or_else(|| VisionError::Internal("sRGB color space unavailable".into()))?;

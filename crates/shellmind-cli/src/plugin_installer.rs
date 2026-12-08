@@ -421,11 +421,15 @@ pub fn uninstall_from_hosts_in(
     }
 
     let cache = cache_dir.map(|dir| {
-        let removed = remove_dir_if_exists(dir, dry_run);
+        let removed = if purge_cache {
+            remove_dir_if_exists(dir, dry_run)
+        } else {
+            false
+        };
         json!({
             "kind": "cache",
             "path": dir.display().to_string(),
-            "purged": purge_cache && removed,
+            "purged": removed && !dry_run,
             "dry_run": dry_run
         })
     });
@@ -1613,5 +1617,33 @@ mod uninstall_tests {
         );
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn uninstall_preserves_cache_dir_when_purge_cache_is_false() {
+        let base =
+            std::env::temp_dir().join(format!("smv-uninstall-cache-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let cache = base.join("cache");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let sentinel = cache.join("eng.traineddata");
+        fs::write(&sentinel, b"model-bytes").unwrap();
+
+        let report = uninstall_from_hosts_in(&home, &[], false, false, false, Some(&cache));
+        assert!(
+            sentinel.is_file(),
+            "cache directory must NOT be deleted when purge_cache=false"
+        );
+        assert_eq!(report["cache"]["purged"], false);
+
+        let purged = uninstall_from_hosts_in(&home, &[], true, false, false, Some(&cache));
+        assert!(
+            !cache.exists(),
+            "cache directory must be deleted when purge_cache=true"
+        );
+        assert_eq!(purged["cache"]["purged"], true);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

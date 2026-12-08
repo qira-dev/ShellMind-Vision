@@ -356,16 +356,39 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
 
     let w = image.width() as u32;
     let h = image.height() as u32;
+    if w == 0 || h == 0 {
+        return Err(VisionError::Internal(
+            "CGDisplay::screenshot returned a 0x0 image".into(),
+        ));
+    }
     let bpr = image.bytes_per_row();
     let data = image.data();
     let raw = data.bytes();
+    let row_bytes_len = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| VisionError::PayloadTooLarge("CGDisplay row width overflow".into()))?;
+    let expected_len = row_bytes_len
+        .checked_mul(h as usize)
+        .ok_or_else(|| VisionError::PayloadTooLarge("CGDisplay RGBA buffer overflow".into()))?;
+    if expected_len > 256 * 1024 * 1024 {
+        return Err(VisionError::PayloadTooLarge(format!(
+            "CGDisplay RGBA buffer {expected_len} bytes exceeds 256 MiB cap"
+        )));
+    }
 
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let mut rgba = Vec::with_capacity(expected_len);
     for row in 0..(h as usize) {
-        let start = row * bpr;
-        let end = start + (w as usize) * 4;
+        let start = row
+            .checked_mul(bpr)
+            .ok_or_else(|| VisionError::Internal("CGDisplay stride overflow".into()))?;
+        let end = start
+            .checked_add(row_bytes_len)
+            .ok_or_else(|| VisionError::Internal("CGDisplay row end overflow".into()))?;
         if end > raw.len() {
-            break;
+            return Err(VisionError::Internal(format!(
+                "CGDisplay buffer truncated at row {row}: need {end} bytes, have {}",
+                raw.len()
+            )));
         }
         for px in raw[start..end].as_chunks::<4>().0 {
             // CoreGraphics returns BGRA8 premultiplied -> RGBA8
@@ -374,6 +397,12 @@ pub fn capture_frame(target: &CaptureTarget) -> Result<CapturedFrame> {
             rgba.push(px[0]);
             rgba.push(255);
         }
+    }
+    if rgba.len() != expected_len {
+        return Err(VisionError::Internal(format!(
+            "CGDisplay RGBA buffer length mismatch: got {}, expected {expected_len}",
+            rgba.len()
+        )));
     }
 
     let sha256 = sha256_hex(&rgba);
@@ -765,7 +794,9 @@ pub fn scan_installed_apps() -> Vec<AppInfo> {
 }
 
 pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<WindowInfo> {
-    let apps = scan_installed_apps();
+    let apps = tokio::task::spawn_blocking(scan_installed_apps)
+        .await
+        .map_err(|e| VisionError::Internal(format!("scan_installed_apps join: {e}")))?;
     let entry = apps
         .into_iter()
         .find(|a| a.app_id.eq_ignore_ascii_case(app_id))
@@ -774,22 +805,28 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
         .executable
         .ok_or_else(|| VisionError::LaunchRefusedNotAllowlisted(app_id.into()))?;
 
-    let existing: HashSet<String> = list_windows()
+    let existing: HashSet<String> = tokio::task::spawn_blocking(list_windows)
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
         .unwrap_or_default()
         .into_iter()
         .map(|w| w.window_id)
         .collect();
 
-    tokio::process::Command::new("/usr/bin/open")
+    let mut child = tokio::process::Command::new("/usr/bin/open")
         .arg("-a")
         .arg(&bundle_path)
         .spawn()
         .map_err(|e| VisionError::Internal(format!("failed launching '{}': {e}", entry.app_id)))?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms.clamp(500, 60_000));
     while start.elapsed() < deadline {
-        if let Ok(wins) = list_windows() {
+        if let Ok(Ok(wins)) = tokio::task::spawn_blocking(list_windows).await {
             if let Some(new_win) = wins
                 .iter()
                 .find(|w| !existing.contains(&w.window_id))
@@ -824,7 +861,7 @@ pub fn clipboard_has_concealed_marker() -> bool {
     use objc2::runtime::AnyObject;
     use objc2_foundation::NSString;
 
-    unsafe {
+    objc2::rc::autoreleasepool(|_| unsafe {
         let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
         if pasteboard.is_null() {
             return false;
@@ -848,7 +885,7 @@ pub fn clipboard_has_concealed_marker() -> bool {
             let is_transient: bool = msg_send![element, isEqualToString: &*transient];
             is_concealed || is_transient
         })
-    }
+    })
 }
 
 pub fn read_clipboard(max_bytes: usize) -> Result<ClipboardContent> {

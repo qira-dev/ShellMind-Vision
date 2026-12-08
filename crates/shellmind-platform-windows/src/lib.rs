@@ -226,9 +226,14 @@ mod backend {
     #[async_trait]
     impl ClipboardProvider for WindowsPlatformBackend {
         async fn read(&self, max_bytes: usize) -> Result<ClipboardContent> {
-            tokio::task::spawn_blocking(move || win32::read_clipboard(max_bytes))
-                .await
-                .map_err(|e| VisionError::Internal(format!("clipboard join: {e}")))?
+            tokio::task::spawn_blocking(move || {
+                if win32::clipboard_has_concealed_marker() {
+                    return Ok(ClipboardContent::Concealed);
+                }
+                win32::read_clipboard(max_bytes)
+            })
+            .await
+            .map_err(|e| VisionError::Internal(format!("clipboard join: {e}")))?
         }
 
         async fn write_text(&self, text: &str) -> Result<()> {

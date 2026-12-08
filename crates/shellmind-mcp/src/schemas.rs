@@ -329,6 +329,9 @@ pub struct EmptyArgs {}
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WindowIdArgs {
     pub window_id: String,
+    /// Validate policy without mutating window state.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -336,6 +339,9 @@ pub struct LaunchAppArgs {
     pub app_id: String,
     #[serde(default = "default_wait_timeout_ms")]
     pub timeout_ms: u64,
+    /// Validate policy without launching the application.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -343,6 +349,9 @@ pub struct MoveWindowArgs {
     pub window_id: String,
     pub x: f64,
     pub y: f64,
+    /// Validate policy without moving the window.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -350,6 +359,9 @@ pub struct ResizeWindowArgs {
     pub window_id: String,
     pub width: f64,
     pub height: f64,
+    /// Validate policy without resizing the window.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 // ============================================================================
@@ -468,6 +480,9 @@ pub struct ClipboardReadArgs {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ClipboardWriteArgs {
     pub text: String,
+    /// Validate policy without writing to the clipboard.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -487,6 +502,9 @@ pub struct A11yInvokeNodeArgs {
     /// Action: `press`, `toggle`, `select`, `expand`, `collapse`, `focus`, `set_value`, `scroll_into_view`.
     pub action: String,
     pub value: Option<String>,
+    /// Validate policy and action without invoking the native accessibility node.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Returns all 32 canonical MCP tool definitions with compile-time `schemars` schemas.

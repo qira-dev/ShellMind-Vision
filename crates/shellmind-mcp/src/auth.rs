@@ -140,12 +140,19 @@ fn build_allowed_hosts(extra_csv: Option<&str>) -> Result<Vec<String>> {
 fn strip_host_port(host: &str) -> &str {
     if let Some(bracketed) = host.strip_prefix('[') {
         if let Some(end) = bracketed.find(']') {
-            return &host[..=end + 1];
+            let rest = &host[end + 2..];
+            let rest_ok = rest.is_empty()
+                || rest.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+                });
+            if rest_ok {
+                return &host[..=end + 1];
+            }
         }
         return host;
     }
     match host.rsplit_once(':') {
-        Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+        Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => name,
         _ => host,
     }
 }
@@ -188,6 +195,10 @@ mod tests {
         assert!(cfg.is_host_allowed(Some("127.0.0.1:39200")));
         assert!(cfg.is_host_allowed(Some("localhost:39200")));
         assert!(cfg.is_host_allowed(Some("[::1]:39200")));
+        assert!(cfg.is_host_allowed(Some("[::1]")));
+        assert!(!cfg.is_host_allowed(Some("[::1]evil.com")));
+        assert!(!cfg.is_host_allowed(Some("[::1]:notaport")));
+        assert!(!cfg.is_host_allowed(Some("[::1]:")));
         assert!(!cfg.is_host_allowed(Some("evil.com:39200")));
         assert!(!cfg.is_host_allowed(None));
     }

@@ -165,14 +165,27 @@ impl SafetyPolicy {
 }
 
 /// Normalizes a free-form chord string (`"Ctrl+Alt+Delete"`) to a canonical form that is
-/// case-insensitive AND modifier-order-insensitive: parts are lowercased and sorted, so
-/// `Ctrl+Alt+Delete`, `alt+ctrl+delete`, and `Alt+Ctrl+DEL` all normalize identically.
+/// case-insensitive, alias-normalized, AND modifier-order-insensitive: parts are lowercased,
+/// canonicalized (`control`->`ctrl`, `del`->`delete`, `cmd`/`win`/`meta`->`super`, `option`->`alt`),
+/// and sorted, so `Ctrl+Alt+Delete`, `alt+ctrl+delete`, and `Alt+Ctrl+DEL` all normalize identically.
 pub fn normalize_chord_str(raw: &str) -> String {
     let mut parts: Vec<String> = raw
         .split('+')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
+        .map(|part| {
+            let lc = part.to_lowercase();
+            match lc.as_str() {
+                "control" => "ctrl".to_string(),
+                "del" => "delete".to_string(),
+                "esc" => "escape".to_string(),
+                "return" => "enter".to_string(),
+                "bs" => "backspace".to_string(),
+                "option" | "opt" => "alt".to_string(),
+                "cmd" | "command" | "meta" | "win" | "windows" => "super".to_string(),
+                _ => lc,
+            }
+        })
         .collect();
     parts.sort();
     parts.dedup();
@@ -265,7 +278,11 @@ impl SafetyPolicy {
             });
             if overlaps_pw && matches!(el.source, ElementSource::Ocr | ElementSource::A11yAndOcr) {
                 el.states.password = true;
-                if el.source == ElementSource::Ocr && !el.name.is_empty() {
+                if (el.source == ElementSource::Ocr
+                    || (el.source == ElementSource::A11yAndOcr
+                        && el.role != A11yRole::PasswordInput))
+                    && !el.name.is_empty()
+                {
                     el.name = PASSWORD_MASK.to_string();
                 }
                 if el.value.as_ref().is_some_and(|v| !v.is_empty()) {

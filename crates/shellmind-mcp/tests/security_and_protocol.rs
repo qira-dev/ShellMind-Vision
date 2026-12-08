@@ -1612,3 +1612,177 @@ async fn mcp_progress_token_emits_batch_progress_notifications() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn audit_regressions_policy_dry_run_cancel_and_notifications() {
+    use shellmind_core::VisionError;
+    use shellmind_mcp::{RequestScope, dispatch_payload_with_scope};
+
+    let base = std::env::temp_dir().join(format!("smv-audit-reg-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(&base);
+    paths.ensure_dirs().unwrap();
+    let runtime = McpRuntime::new(
+        Arc::new(MockPlatformBackend::new()),
+        SafetyPolicy::default(),
+        paths,
+        "test-binary-sha256".into(),
+    );
+
+    // SMV-003: a11y_invoke_node rejects pid: 0 (no blocked-app bypass).
+    let zero_pid = runtime
+        .call_tool(
+            "a11y_invoke_node",
+            json!({
+                "handle_id": "mock://win-vault/btn",
+                "pid": 0,
+                "expect_name": "Unlock",
+                "expect_role": "button",
+                "action": "press"
+            }),
+        )
+        .await;
+    assert!(matches!(zero_pid, Err(VisionError::InvalidInput(_))));
+
+    // SMV-004: Modifier::Mod + Alt + Delete and alias "Ctrl+Alt+Del" are blocked.
+    if !cfg!(target_os = "macos") {
+        let mod_chord = runtime
+            .call_tool(
+                "press_key",
+                json!({
+                    "modifiers": ["mod", "alt"],
+                    "key": "Delete"
+                }),
+            )
+            .await;
+        assert!(matches!(mod_chord, Err(VisionError::PolicyDenied(_))));
+    }
+    assert_eq!(
+        shellmind_core::policy::normalize_chord_str("Ctrl+Alt+Del"),
+        shellmind_core::policy::normalize_chord_str("alt+control+delete")
+    );
+
+    // SMV-005: batch_actions(dry_run: true) validates without mutating close_window/clipboard_write.
+    let before_wins = runtime
+        .backend
+        .windows()
+        .list_windows()
+        .await
+        .unwrap()
+        .len();
+    let dry_batch = runtime
+        .call_tool(
+            "batch_actions",
+            json!({
+                "dry_run": true,
+                "steps": [
+                    { "tool": "close_window", "args": { "window_id": "win-1" } },
+                    { "tool": "activate_window", "args": { "window_id": "win-1" } },
+                    { "tool": "clipboard_write", "args": { "text": "must-not-write" } }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_batch["ok"], true, "dry_batch failed: {dry_batch}");
+    let after_wins = runtime
+        .backend
+        .windows()
+        .list_windows()
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(
+        before_wins, after_wins,
+        "close_window must not execute on dry_run"
+    );
+
+    // SMV-010: kill-switch blocks activate_window.
+    std::fs::write(runtime.paths.pause_flag_file(), b"paused").unwrap();
+    let paused_act = runtime
+        .call_tool("activate_window", json!({ "window_id": "win-1" }))
+        .await;
+    assert!(matches!(paused_act, Err(VisionError::PolicyDenied(_))));
+    let _ = std::fs::remove_file(runtime.paths.pause_flag_file());
+
+    // SMV-029: JSON-RPC 2.0 notification without `id` returns None even for non-notifications/* methods.
+    let notif = dispatch_payload_with_scope(
+        &runtime,
+        json!({ "jsonrpc": "2.0", "method": "ping" }),
+        RequestScope::default(),
+    )
+    .await;
+    assert!(
+        notif.is_none(),
+        "id-less ping notification must not emit a response"
+    );
+
+    // SMV-014: cancellation notifications are isolated by session_id.
+    let runtime_arc = Arc::new(runtime);
+    let rt_a = runtime_arc.clone();
+    let task_a = tokio::spawn(async move {
+        dispatch_payload_with_scope(
+            &rt_a,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for",
+                    "arguments": {
+                        "condition": "text_appears",
+                        "target": "never-exists-xyz",
+                        "timeout_ms": 5000,
+                        "poll_ms": 50
+                    }
+                }
+            }),
+            RequestScope {
+                session_id: Some("sess-A".into()),
+                progress_sink: None,
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // Session B cancels id 99: MUST NOT cancel Session A.
+    let _ = dispatch_payload_with_scope(
+        &runtime_arc,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 99 }
+        }),
+        RequestScope {
+            session_id: Some("sess-B".into()),
+            progress_sink: None,
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !task_a.is_finished(),
+        "Session B cancellation must not cancel Session A"
+    );
+    // Session A cancels its own id 99: MUST abort promptly.
+    let _ = dispatch_payload_with_scope(
+        &runtime_arc,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 99 }
+        }),
+        RequestScope {
+            session_id: Some("sess-A".into()),
+            progress_sink: None,
+        },
+    )
+    .await;
+    let res_a = tokio::time::timeout(std::time::Duration::from_secs(2), task_a)
+        .await
+        .expect("Session A must cancel promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_a["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

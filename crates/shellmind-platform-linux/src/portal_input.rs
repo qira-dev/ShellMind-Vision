@@ -33,11 +33,21 @@ fn next_portal_epoch() -> u64 {
     PORTAL_SESSION_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Ordered emergency release events emitted from `InputGuard::Drop` on Wayland portals.
+#[derive(Debug, Clone, Copy)]
+enum PortalReleaseEvent {
+    Button(i32),
+    Keycode(i32),
+    Keysym(i32),
+}
+
 /// Persistent XDG Desktop Portal `RemoteDesktop` session for native Wayland pointer & keyboard
 /// injection (works on GNOME, KDE Plasma, Hyprland, Sway, COSMIC without XWayland/uinput).
 #[derive(Debug, Clone, Default)]
 pub struct PortalInputManager {
     active: Arc<Mutex<Option<ActivePortalSession>>>,
+    release_tx:
+        Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<PortalReleaseEvent>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,75 +70,63 @@ impl PortalInputManager {
         Self::default()
     }
 
-    /// Best-effort async release triggered from `InputGuard::Drop` when a Wayland Portal
-    /// click/drag/key-chord future is cancelled or errors mid-flight.
-    pub fn spawn_best_effort_release_button(&self, evdev_button: i32) {
+    fn enqueue_best_effort_release(&self, event: PortalReleaseEvent) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut slot = self
+            .release_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = slot.as_ref()
+            && tx.send(event).is_ok()
+        {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PortalReleaseEvent>();
         let active = self.active.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+        handle.spawn(async move {
+            while let Some(ev) = rx.recv().await {
                 let guard = active.lock().await;
                 if let Some(sess) = guard.as_ref() {
                     let empty: HashMap<&str, Value<'_>> = HashMap::new();
+                    let (method, code) = match ev {
+                        PortalReleaseEvent::Button(b) => ("NotifyPointerButton", b),
+                        PortalReleaseEvent::Keycode(k) => ("NotifyKeyboardKeycode", k),
+                        PortalReleaseEvent::Keysym(s) => ("NotifyKeyboardKeysym", s),
+                    };
                     let _ = sess
                         .conn
                         .call_method(
                             Some("org.freedesktop.portal.Desktop"),
                             "/org/freedesktop/portal/desktop",
                             Some("org.freedesktop.portal.RemoteDesktop"),
-                            "NotifyPointerButton",
-                            &(&sess.session_handle, empty, evdev_button, 0_u32),
+                            method,
+                            &(&sess.session_handle, empty, code, 0_u32),
                         )
                         .await;
                 }
-            });
-        }
+            }
+        });
+        let _ = tx.send(event);
+        *slot = Some(tx);
+    }
+
+    /// Best-effort async release triggered from `InputGuard::Drop` when a Wayland Portal
+    /// click/drag/key-chord future is cancelled or errors mid-flight.
+    pub fn spawn_best_effort_release_button(&self, evdev_button: i32) {
+        self.enqueue_best_effort_release(PortalReleaseEvent::Button(evdev_button));
     }
 
     /// Best-effort async key release triggered from `InputGuard::Drop` on cancellation/error.
     pub fn spawn_best_effort_release_key(&self, evdev_keycode: i32) {
-        let active = self.active.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let guard = active.lock().await;
-                if let Some(sess) = guard.as_ref() {
-                    let empty: HashMap<&str, Value<'_>> = HashMap::new();
-                    let _ = sess
-                        .conn
-                        .call_method(
-                            Some("org.freedesktop.portal.Desktop"),
-                            "/org/freedesktop/portal/desktop",
-                            Some("org.freedesktop.portal.RemoteDesktop"),
-                            "NotifyKeyboardKeycode",
-                            &(&sess.session_handle, empty, evdev_keycode, 0_u32),
-                        )
-                        .await;
-                }
-            });
-        }
+        self.enqueue_best_effort_release(PortalReleaseEvent::Keycode(evdev_keycode));
     }
 
     /// Best-effort XKB keysym release triggered from `InputGuard::Drop` when a Wayland
     /// keysym-typed future is cancelled or errors between press and release.
     pub fn spawn_best_effort_release_keysym(&self, keysym: i32) {
-        let active = self.active.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let guard = active.lock().await;
-                if let Some(sess) = guard.as_ref() {
-                    let empty: HashMap<&str, Value<'_>> = HashMap::new();
-                    let _ = sess
-                        .conn
-                        .call_method(
-                            Some("org.freedesktop.portal.Desktop"),
-                            "/org/freedesktop/portal/desktop",
-                            Some("org.freedesktop.portal.RemoteDesktop"),
-                            "NotifyKeyboardKeysym",
-                            &(&sess.session_handle, empty, keysym, 0_u32),
-                        )
-                        .await;
-                }
-            });
-        }
+        self.enqueue_best_effort_release(PortalReleaseEvent::Keysym(keysym));
     }
 
     /// Opens the persistent RemoteDesktop session on first use, refreshes the idle timer, and

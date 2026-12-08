@@ -823,6 +823,12 @@ fn acquire_models_lock(models_dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+async fn acquire_models_lock_async(models_dir: PathBuf) -> Result<File> {
+    tokio::task::spawn_blocking(move || acquire_models_lock(&models_dir))
+        .await
+        .map_err(|e| VisionError::Internal(format!("model install lock join failed: {e}")))?
+}
+
 fn save_persisted_active_languages(state_dir: &Path, langs: &[String]) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let path = active_file_path(state_dir);
@@ -1034,7 +1040,7 @@ pub async fn ensure_languages_with_state(
     }
 
     // Serialize concurrent installs across subagents/terminals using an exclusive file lock.
-    let _install_lock = acquire_models_lock(models_dir)?;
+    let _install_lock = acquire_models_lock_async(models_dir.to_path_buf()).await?;
 
     // Companion `eng.traineddata` invariant: whenever any non-English model is provisioned,
     // make sure `eng.traineddata` is also available in `models_dir` so combined `ben+eng` with
@@ -1545,7 +1551,7 @@ pub async fn install_script_pack(paths: &AppPaths, script: OcrScriptPack) -> Res
         .join("onnx_ppocr")
         .join(script.dir_name());
     fs::create_dir_all(&pack_dir)?;
-    let _install_lock = acquire_models_lock(&pack_dir)?;
+    let _install_lock = acquire_models_lock_async(pack_dir.clone()).await?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()
@@ -1577,7 +1583,7 @@ pub async fn install_onnx_runtime(paths: &AppPaths) -> Result<PathBuf> {
     };
     let runtime_dir = paths.onnx_runtime_dir();
     fs::create_dir_all(&runtime_dir)?;
-    let _install_lock = acquire_models_lock(&runtime_dir)?;
+    let _install_lock = acquire_models_lock_async(runtime_dir.clone()).await?;
 
     let dylib_dest = runtime_dir.join(spec.dylib_name);
     if dylib_dest.is_file() {
@@ -1654,32 +1660,31 @@ fn extract_runtime_dylib(archive: &[u8], spec: &OnnxRuntimeSpec, runtime_dir: &P
                 atomic_write_bytes(&runtime_dir.join(base), &out)?;
             }
         }
-        return Ok(());
-    }
-
-    let gz = flate2::read::GzDecoder::new(archive);
-    let mut tar = tar::Archive::new(gz);
-    for entry in tar
-        .entries()
-        .map_err(|e| VisionError::Internal(format!("tar read failed: {e}")))?
-    {
-        let mut entry =
-            entry.map_err(|e| VisionError::Internal(format!("tar entry failed: {e}")))?;
-        let path = entry
-            .path()
-            .map_err(|e| VisionError::Internal(format!("tar path failed: {e}")))?
-            .to_path_buf();
-        let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if entry.header().entry_type().is_symlink() || base.contains('/') {
-            continue;
-        }
-        if base == spec.dylib_name || is_versioned_dylib_sibling(base, spec.dylib_name) {
-            let mut out = Vec::new();
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| VisionError::Internal(format!("tar extract failed: {e}")))?;
-            atomic_write_bytes(&runtime_dir.join(base), &out)?;
+    } else {
+        let gz = flate2::read::GzDecoder::new(archive);
+        let mut tar = tar::Archive::new(gz);
+        for entry in tar
+            .entries()
+            .map_err(|e| VisionError::Internal(format!("tar read failed: {e}")))?
+        {
+            let mut entry =
+                entry.map_err(|e| VisionError::Internal(format!("tar entry failed: {e}")))?;
+            let path = entry
+                .path()
+                .map_err(|e| VisionError::Internal(format!("tar path failed: {e}")))?
+                .to_path_buf();
+            let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if entry.header().entry_type().is_symlink() || base.contains('/') {
+                continue;
+            }
+            if base == spec.dylib_name || is_versioned_dylib_sibling(base, spec.dylib_name) {
+                let mut out = Vec::new();
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| VisionError::Internal(format!("tar extract failed: {e}")))?;
+                atomic_write_bytes(&runtime_dir.join(base), &out)?;
+            }
         }
     }
 
@@ -1719,12 +1724,29 @@ pub async fn install_onnx_ppocr_models(
     let model_dir = paths.models_dir().join("onnx_ppocr");
     fs::create_dir_all(&model_dir)?;
     fs::create_dir_all(paths.onnx_runtime_dir())?;
-    let _install_lock = acquire_models_lock(&model_dir)?;
+    let _install_lock = acquire_models_lock_async(model_dir.clone()).await?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("refusing HTTPS->HTTP redirect downgrade")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|e| VisionError::Internal(format!("HTTP client init failed: {e}")))?;
+
+    let allowed_hosts: &[&str] = &[
+        "huggingface.co",
+        "github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ];
 
     for (filename, url, min_bytes) in [
         ("det.onnx", det_url, 10_000_usize),
@@ -1735,9 +1757,17 @@ pub async fn install_onnx_ppocr_models(
         if dest.is_file() {
             continue;
         }
-        if !url.starts_with("https://") {
+        let parsed = reqwest::Url::parse(url).map_err(|e| {
+            VisionError::InvalidInput(format!("invalid model URL for {filename}: {e}"))
+        })?;
+        let host_ok = parsed.host_str().is_some_and(|h| {
+            allowed_hosts
+                .iter()
+                .any(|allowed| h.eq_ignore_ascii_case(allowed))
+        });
+        if parsed.scheme() != "https" || !host_ok {
             return Err(VisionError::InvalidInput(format!(
-                "refusing non-HTTPS model URL for {filename}: {url}"
+                "refusing unallowlisted or non-HTTPS model URL for {filename}: {url}"
             )));
         }
         let resp = client.get(url).send().await.map_err(|e| {

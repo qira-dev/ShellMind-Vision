@@ -94,10 +94,14 @@ pub async fn launch_allowlisted_app(
         cmd.env("DBUS_SESSION_BUS_ADDRESS", b);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| VisionError::Internal(format!("failed spawning '{}': {e}", entry.app_id)))?;
     let spawned_pid = child.id().unwrap_or(0);
+    // Reap the spawned child asynchronously so long-lived daemons never accumulate zombies.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
 
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms.clamp(500, 60_000));

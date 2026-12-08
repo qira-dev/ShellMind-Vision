@@ -32,8 +32,14 @@ pub fn render_som_overlay(
             .unwrap_or_else(|| transform.logical_to_physical_rect(el.logical_bbox));
         let x0 = phys.x.clamp(0, (w - 1) as i32) as u32;
         let y0 = phys.y.clamp(0, (h - 1) as i32) as u32;
-        let x1 = (phys.x + phys.width as i32).clamp(0, (w - 1) as i32) as u32;
-        let y1 = (phys.y + phys.height as i32).clamp(0, (h - 1) as i32) as u32;
+        let x1 = phys
+            .x
+            .saturating_add(phys.width as i32)
+            .clamp(0, (w - 1) as i32) as u32;
+        let y1 = phys
+            .y
+            .saturating_add(phys.height as i32)
+            .clamp(0, (h - 1) as i32) as u32;
 
         let color = match el.source {
             ElementSource::A11y | ElementSource::A11yAndOcr => Rgba([16, 185, 129, 255]), // emerald

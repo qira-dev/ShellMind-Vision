@@ -384,9 +384,25 @@ pub fn invoke_ax_node(
                     cfv.as_CFTypeRef(),
                 )
             }
-            A11yAction::Expand | A11yAction::Collapse => {
-                let act = CFString::new("AXShowMenu");
-                AXUIElementPerformAction(current, act.as_concrete_TypeRef())
+            A11yAction::Expand => {
+                let attr = CFString::new("AXExpanded");
+                let tv = CFBoolean::true_value();
+                let set_res = AXUIElementSetAttributeValue(
+                    current,
+                    attr.as_concrete_TypeRef(),
+                    tv.as_CFTypeRef(),
+                );
+                if set_res == kAXErrorSuccess {
+                    set_res
+                } else {
+                    let act = CFString::new("AXShowMenu");
+                    AXUIElementPerformAction(current, act.as_concrete_TypeRef())
+                }
+            }
+            A11yAction::Collapse => {
+                let attr = CFString::new("AXExpanded");
+                let fv = CFBoolean::false_value();
+                AXUIElementSetAttributeValue(current, attr.as_concrete_TypeRef(), fv.as_CFTypeRef())
             }
         };
 
@@ -447,7 +463,12 @@ unsafe fn find_matching_ax_window(
             }
         }
 
-        let chosen_idx = best_idx.unwrap_or(0);
+        let Some(chosen_idx) = best_idx.filter(|_| best_score > 0) else {
+            for w in windows {
+                CFRelease(w.cast());
+            }
+            return None;
+        };
         let chosen = windows[chosen_idx];
         for (i, w) in windows.into_iter().enumerate() {
             if i != chosen_idx {

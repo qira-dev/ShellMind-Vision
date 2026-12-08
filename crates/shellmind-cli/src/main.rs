@@ -1002,9 +1002,12 @@ async fn main() {
             purge_cache,
             dry_run,
         } => {
-            // Stop the singleton daemon cleanly first (best-effort; uninstall proceeds
-            // even when no daemon is running).
-            let stopped = stop_daemon(&paths, &cli.host, cli.port).await;
+            // Stop the singleton daemon cleanly first unless previewing with --dry-run.
+            let stopped = if dry_run {
+                serde_json::json!({ "ok": true, "stopped": false, "dry_run": true })
+            } else {
+                stop_daemon(&paths, &cli.host, cli.port).await
+            };
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
@@ -1089,6 +1092,9 @@ async fn main() {
                 if let Err(e) = &runtime_result {
                     eprintln!("onnxruntime bootstrap warning: {e}");
                 }
+                let custom_urls = det_url != DEFAULT_PPOCR_DET_URL
+                    || rec_url != DEFAULT_PPOCR_REC_URL
+                    || keys_url != DEFAULT_PPOCR_KEYS_URL;
                 if let Some(script_raw) = script.as_deref() {
                     let parsed = OcrScriptPack::parse(script_raw).ok_or_else(|| {
                         shellmind_core::VisionError::InvalidInput(format!(
@@ -1104,6 +1110,7 @@ async fn main() {
                                         "ok": true,
                                         "script": pack.dir_name(),
                                         "pack_dir": pack_dir.display().to_string(),
+                                        "onnx_ppocr": onnx_engine_status(&paths),
                                         "onnxruntime": runtime_result.as_ref().ok().map(|p| p.display().to_string())
                                     })
                                 );
@@ -1113,6 +1120,32 @@ async fn main() {
                                 std::process::exit(1);
                             }
                         },
+                        Err(e) => {
+                            eprintln!("engine install error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else if !custom_urls {
+                    // Default (no --script and no custom URL override): install the SHA-256 pinned English pack.
+                    match install_script_pack(&paths, OcrScriptPack::Eng).await {
+                        Ok(pack_dir) => {
+                            let status = onnx_engine_status(&paths);
+                            let out = serde_json::json!({
+                                "ok": true,
+                                "script": OcrScriptPack::Eng.dir_name(),
+                                "pack_dir": pack_dir.display().to_string(),
+                                "onnx_ppocr": status,
+                                "note": if status.runtime_installed {
+                                    "ONNX PP-OCR runtime and SHA-256 pinned models are ready."
+                                } else {
+                                    "SHA-256 pinned PP-OCR models downloaded; place libonnxruntime.{so,dylib} / onnxruntime.dll into onnx_runtime_dir (or set ORT_DYLIB_PATH) to activate Tier-2 ONNX inference."
+                                }
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                            );
+                        }
                         Err(e) => {
                             eprintln!("engine install error: {e}");
                             std::process::exit(1);
