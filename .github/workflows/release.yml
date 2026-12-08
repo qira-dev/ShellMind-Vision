@@ -96,11 +96,11 @@ jobs:
             target: aarch64-pc-windows-msvc
             ext: ".exe"
             archive: zip
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
