@@ -221,9 +221,9 @@ Automated on every commit and release by [`scripts/run_benchmarks.sh`](scripts/r
 
 | Target / Benchmark | SLO Guardrail | Verified Result |
 | :--- | :---: | :---: |
-| **Linux `x86_64` / `aarch64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`4.13 MiB`** / **`3.87 MiB`** `.tar.gz` |
-| **macOS `aarch64` / `x86_64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`3.60 MiB`** / **`3.71 MiB`** `.tar.gz` |
-| **Windows `x86_64` / `aarch64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`3.55 MiB`** / **`3.42 MiB`** `.zip` |
+| **Linux `x86_64` / `aarch64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`4.23 MiB`** / **`3.97 MiB`** `.tar.gz` |
+| **macOS `aarch64` / `x86_64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`3.69 MiB`** / **`3.81 MiB`** `.tar.gz` |
+| **Windows `x86_64` / `aarch64` Archive** (`v4.0.0`) | Binary `<= 20 MiB` | **`3.65 MiB`** / **`3.52 MiB`** `.zip` |
 | **1,000-Element SVG Structural Parse** (`bench`) | `< 15.0 ms` (50 ms CI) | **`2.48 ms`** (`roxmltree` + `kurbo` exact Bezier extrema) |
 | **1280×720 UI Contour Detection** (`bench`) | `< 50.0 ms` (250 ms CI) | **`14.36 ms`** (12 UI boxes detected) |
 | **1280×720 Set-of-Mark `[eN]` RAM PNG** (`bench`) | `< 50.0 ms` (500 ms CI) | **`16.44 ms`** (`21.7 KB` in-RAM PNG) |

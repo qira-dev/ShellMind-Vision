@@ -13,20 +13,20 @@ class ShellmindVision < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Vision/releases/download/v#{version}/shellmind-vision-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "79db83a927d09ef2c5fbc48b3aa06a6199e91e9aaf6652846a59b1e8f992f249"
+      sha256 "4b6adcf2769a0f96c269250aa4b4230f7a11d9bd6f7e93c81d24228350959d58"
     else
       url "https://github.com/qira-dev/ShellMind-Vision/releases/download/v#{version}/shellmind-vision-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "dd4a70dd76639124c7bff6d34b3152f260d0fa7758706b17239918d3ca5a1064"
+      sha256 "4310063714f2256d244e910dadddd2ec67dcbef98ca4fe46b41f426420dc941b"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/qira-dev/ShellMind-Vision/releases/download/v#{version}/shellmind-vision-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "e94463e648dae1b0614513a6c0019611617a6584b342fa99d363201748ddb092"
+      sha256 "1ab675770c0a782da6b76a631c6787b4da85af02bcc0f2830ff21ffe6e927e03"
     else
       url "https://github.com/qira-dev/ShellMind-Vision/releases/download/v#{version}/shellmind-vision-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "ac1b62119fcd7acfee64c3b9a5ff614a13b19f8a3fbffec6993dd6f510561ade"
+      sha256 "7948a7a3459c8fa376157e0ebc74ddf218f0cca0c6c717c192e9974a8f050f99"
     end
   end
 
