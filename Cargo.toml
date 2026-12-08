@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.1"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -45,13 +45,13 @@ return_self_not_must_use = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
-shellmind-core = { version = "3.0.1", path = "crates/shellmind-core" }
-shellmind-platform = { version = "3.0.1", path = "crates/shellmind-platform" }
-shellmind-platform-linux = { version = "3.0.1", path = "crates/shellmind-platform-linux" }
-shellmind-platform-windows = { version = "3.0.1", path = "crates/shellmind-platform-windows" }
-shellmind-platform-macos = { version = "3.0.1", path = "crates/shellmind-platform-macos" }
-shellmind-vision = { version = "3.0.1", path = "crates/shellmind-vision" }
-shellmind-mcp = { version = "3.0.1", path = "crates/shellmind-mcp" }
+shellmind-core = { version = "4.0.0", path = "crates/shellmind-core" }
+shellmind-platform = { version = "4.0.0", path = "crates/shellmind-platform" }
+shellmind-platform-linux = { version = "4.0.0", path = "crates/shellmind-platform-linux" }
+shellmind-platform-windows = { version = "4.0.0", path = "crates/shellmind-platform-windows" }
+shellmind-platform-macos = { version = "4.0.0", path = "crates/shellmind-platform-macos" }
+shellmind-vision = { version = "4.0.0", path = "crates/shellmind-vision" }
+shellmind-mcp = { version = "4.0.0", path = "crates/shellmind-mcp" }
 
 # Async & Runtime
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "net", "signal", "process", "fs"] }

@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [4.0.0] - 2026-12-09
+
+### Security & Hardening (Full 69-File Forensic Audit Resolution)
+- **macOS Memory Safety & Backend (`shellmind-platform-macos`):** Retained `+0` borrowed ScreenCaptureKit completion-handler pointers (`CFRetain` / `Retained::retain`) eliminating double-free/UAF crashes on macOS 14+; added `10s` `recv_timeout` on SCK channels; replaced zero-copy `CGDataProvider` borrow in Apple Vision OCR with an owned heap-reclaimed release callback; added `autoreleasepool` to `clipboard_has_concealed_marker`; required positive match threshold in `find_matching_ax_window`; mapped `Expand`/`Collapse` to `AXExpanded`; and failed closed on truncated RGBA capture buffers.
+- **MCP Safety Policy, Dry-Run & Protocol (`shellmind-mcp`, `shellmind-core`):** Rejected `pid: 0` in `a11y_invoke_node`; resolved `Modifier::Mod` to OS-native `ctrl`/`super` and canonicalized chord aliases (`del`, `control`, `cmd`, `option`) before `is_blocked_chord`; added full `dry_run: true` support across `close_window`, `launch_app`, `move_window`, `resize_window`, `activate_window`, `clipboard_write`, and `a11y_invoke_node`; gated `activate_window`, `auto_focus`, and `wait_for(auto_scroll: true)` through kill-switch/rate-limiter/audit; scoped `notifications/cancelled` by `(session_id, request_id)`; forwarded `CallContext` into `batch_actions` steps; re-verified target window geometry before hardware fallback; masked `A11yAndOcr` password-overlapping names; validated bracketed IPv6 `Host` ports; and enforced JSON-RPC 2.0 id-less notification silence.
+- **Windows & Linux Native Parity (`shellmind-platform-windows`, `shellmind-platform-linux`):** Wired `clipboard_has_concealed_marker()` into Windows `ClipboardProvider::read`; filtered `DWMWA_CLOAKED` UWP/inactive-desktop windows; propagated `SendInput` errors in `win32::drag`; added `30s` timeout to WinRT OCR; preserved concealed clipboard markers and cleared post-paste text on Linux `type_text`; validated strict hex Hyprland IPC addresses (fixing `x11:` routing); reaped spawned launcher children; serialized Wayland portal emergency releases; and added AT-SPI2 cycle detection + per-bus PID caching.
+- **Vision/OCR, CLI & Supply-Chain (`shellmind-vision`, `shellmind-cli`, CI):** Guarded `uninstall` cache deletion behind `if purge_cache` and skipped `stop_daemon` on `--dry-run`; routed `OnnxPpOcrEngine` to installed `--script <pack>` directories and defaulted `engine install` to the SHA-256-pinned English pack with HTTPS-only redirects and host allowlisting; offloaded `flock` and preprocessing off Tokio async workers; added `--proto '=https' --tlsv1.2` to `install.sh`; and added `plugins/claude-plugin/.claude-plugin/plugin.json` to `release.yml` tag parity checks.
+
+---
+
 ## [3.0.1] - 2026-12-08
 
 ### Added
