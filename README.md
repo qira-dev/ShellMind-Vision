@@ -19,7 +19,7 @@
 [![MCP Server](https://img.shields.io/badge/MCP-36_Tools_%7C_5_Resources-purple.svg)](docs/mcp.md)
 [![OCR Languages](https://img.shields.io/badge/OCR-124%2B_Languages_(Gate--0)-10B981.svg)](docs/ocr-languages.md)
 
-[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (36 Tools)**](#model-context-protocol-36-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model) · [**Blueprint**](docs/BLUEPRINT.md)
+[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (36 Tools)**](#model-context-protocol-36-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model)
 
 </div>
 
@@ -366,9 +366,6 @@ ShellMind-Vision/
 │   └── manifests/                     # Portable `mcp.json` & OpenAI Codex `codex.mcp.toml` templates
 ├── assets/                            # Adaptive dark/light SVG wordmarks, geometric logos & favicons
 ├── docs/
-│   ├── BLUEPRINT.md                   # End-to-end Pure-Rust system architecture & OS backend specification
-│   ├── PLANNING.md                    # Crate selection & milestone engineering plan
-│   ├── ROADMAP.md                     # Phased 3-OS implementation & parity roadmap
 │   ├── mcp.md                         # Complete 36-tool & 5-resource MCP 2025-11-25 reference
 │   ├── security-model.md              # Localhost HTTP/SSE gates, SafetyPolicy, InputGuard & OS boundary model
 │   ├── ocr-languages.md               # 3-tier script-aware OCR routing & Gate-0 124-language catalog guide

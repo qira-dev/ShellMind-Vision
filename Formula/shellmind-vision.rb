@@ -7,7 +7,7 @@
 class ShellmindVision < Formula
   desc "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated OCR, and native accessibility MCP engine"
   homepage "https://github.com/qira-dev/ShellMind-Vision"
-  version "4.0.0"
+  version "5.0.0"
   license "Apache-2.0"
 
   on_macos do

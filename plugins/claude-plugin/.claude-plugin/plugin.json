@@ -1,6 +1,6 @@
 {
   "name": "shellmind-vision",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine in pure Rust (Linux, Windows, macOS).",
   "author": {
     "name": "Qira-Dev",

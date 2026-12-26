@@ -12,7 +12,7 @@
       "name": "shellmind-vision",
       "source": "./",
       "description": "Pure-Rust desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine for Linux, Windows, and macOS (36 tools + 5 resources + silent @eN A11y actions).",
-      "version": "4.0.0",
+      "version": "5.0.0",
       "icon": "./.claude-plugin/icon.png",
       "author": {
         "name": "Qira-Dev",

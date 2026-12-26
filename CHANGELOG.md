@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [5.0.0] - 2026-12-27
+
+### Added
+- **Zero-Copy Frame & Truth Contracts (`shellmind-core`, `shellmind-platform`):** Added `#![forbid(unsafe_code)]` v5 frame metadata, pixel buffer contracts, truth/abstention types, and `StreamCapturer` / `StreamCapabilities` / `MoveRect` traits with deterministic `MockStreamCapturer`.
+- **SIMD Kernel & Zero-Copy Preprocessing (`shellmind-vision`):** Pure stable Rust SIMD/luma/HDR kernels, `16×16` dirty-tile diffing, and zero-copy `frame_rgba_slice`.
+- **BCEA Consensus OCR & Conflict-Preserving Fusion (`shellmind-vision`):** Exact Clopper–Pearson upper bound calibration, per-script buckets (`Latin`, `Indic`, `Cjk`, `Hdr`), `DriftMonitor`, horizontal-flip spatial validation, `fuse_tri_layer_v5`, and lossless PNG SHA-256 evidence crops.
+- **1px Exact Contour & Z-Order Occlusion DAG (`shellmind-vision`):** Native 1px Scharr/bitset contour detector with 8-connectivity BFS and Wayland-aware `OcclusionDag`.
+- **Temporal Engine Crate (`shellmind-temporal`):** New `#![forbid(unsafe_code)]` crate providing a bounded 64 MiB ring buffer, `move_rects` → `dirty_rects` compositor, SAD block motion vectors, blinking-caret-ignoring `StabilityGate`, closed-loop `ActionProof` & TOCTOU ROI guard, and feature-gated video decoding (`pure-rust-codecs`, `hw-videotoolbox`, `hw-vaapi`, `hw-d3dva`) with B-frame PTS reordering, IDR recovery, DoS bounds, and symlink/traversal validation.
+- **3-OS Stream-Adapter Contracts (`shellmind-platform-{linux,windows,macos}`):** Pure-Rust `#![forbid(unsafe_code)]` `stream_adapter.rs` modules covering Linux `DRM_FORMAT_MOD_LINEAR`/Wayland routing, Windows WGC/DXGI recovery, and macOS `SCStream`/`IOSurface`/Retina scaling.
+- **MCP v5 Surface, CLI & Packaging (`shellmind-mcp`, `shellmind-cli`):** Expanded catalog from **32 → 36** compile-time typed MCP tools (`observe_stream_timeline`, `decode_video_timeline`, `get_evidence_crop`, `verify_action_proof` with `#[serde(deny_unknown_fields)]`), added `v5_temporal_and_codecs` check to `doctor`, synced all plugin skills/rules/manifests, and added `Dockerfile` + `packaging/PKGBUILD`.
+
+### Changed
+- Archived internal planning/roadmap/blueprint/audit documents out of the repository root and `docs/` to keep the open-source repository focused on the runtime project, plugins, and user documentation.
+
+---
+
 ## [4.0.0] - 2026-12-09
 
 ### Security & Hardening (Full 69-File Forensic Audit Resolution)

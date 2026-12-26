@@ -1,6 +1,6 @@
 # Maintainer: ShellMind Contributors
 pkgname=shellmind-vision
-pkgver=4.0.0
+pkgver=5.0.0
 pkgrel=1
 pkgdesc="Pure-Rust MCP desktop perception, OCR, and temporal verification engine"
 arch=('x86_64' 'aarch64')
