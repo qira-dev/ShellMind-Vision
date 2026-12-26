@@ -792,6 +792,42 @@ impl PlatformBackend for MockPlatformBackend {
     }
 }
 
+/// Deterministic in-memory [`StreamCapturer`] for CI tests of temporal pipelines.
+#[derive(Debug)]
+pub struct MockStreamCapturer {
+    frames: RwLock<std::collections::VecDeque<StreamFrame>>,
+    capabilities: StreamCapabilities,
+}
+
+impl MockStreamCapturer {
+    /// Creates a new mock stream yielding `frames` in FIFO order.
+    #[must_use]
+    pub fn new(frames: impl IntoIterator<Item = StreamFrame>) -> Self {
+        Self {
+            frames: RwLock::new(frames.into_iter().collect()),
+            capabilities: StreamCapabilities {
+                active_backend: "mock_stream".into(),
+                supports_hdr: true,
+                supports_move_rects: true,
+                supports_dirty_rects: true,
+                supports_zero_copy: true,
+                supports_explicit_sync: true,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl StreamCapturer for MockStreamCapturer {
+    fn stream_capabilities(&self) -> StreamCapabilities {
+        self.capabilities.clone()
+    }
+
+    async fn next_frame(&self, _timeout_ms: u64) -> Result<Option<StreamFrame>> {
+        Ok(self.frames.write().pop_front())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,41 +923,5 @@ mod tests {
         assert!(stream.stream_capabilities().supports_dirty_rects);
         assert!(stream.next_frame(100).await.unwrap().is_some());
         assert!(stream.next_frame(100).await.unwrap().is_none());
-    }
-}
-
-/// Deterministic in-memory [`StreamCapturer`] for CI tests of temporal pipelines.
-#[derive(Debug)]
-pub struct MockStreamCapturer {
-    frames: RwLock<std::collections::VecDeque<StreamFrame>>,
-    capabilities: StreamCapabilities,
-}
-
-impl MockStreamCapturer {
-    /// Creates a new mock stream yielding `frames` in FIFO order.
-    #[must_use]
-    pub fn new(frames: impl IntoIterator<Item = StreamFrame>) -> Self {
-        Self {
-            frames: RwLock::new(frames.into_iter().collect()),
-            capabilities: StreamCapabilities {
-                active_backend: "mock_stream".into(),
-                supports_hdr: true,
-                supports_move_rects: true,
-                supports_dirty_rects: true,
-                supports_zero_copy: true,
-                supports_explicit_sync: true,
-            },
-        }
-    }
-}
-
-#[async_trait]
-impl StreamCapturer for MockStreamCapturer {
-    fn stream_capabilities(&self) -> StreamCapabilities {
-        self.capabilities.clone()
-    }
-
-    async fn next_frame(&self, _timeout_ms: u64) -> Result<Option<StreamFrame>> {
-        Ok(self.frames.write().pop_front())
     }
 }
