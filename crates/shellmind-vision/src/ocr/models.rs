@@ -1586,8 +1586,19 @@ pub async fn install_onnx_runtime(paths: &AppPaths) -> Result<PathBuf> {
     let _install_lock = acquire_models_lock_async(runtime_dir.clone()).await?;
 
     let dylib_dest = runtime_dir.join(spec.dylib_name);
+    let receipt_path = runtime_dir.join(format!("{}.sha256", spec.dylib_name));
     if dylib_dest.is_file() {
-        return Ok(dylib_dest);
+        let receipt_ok = if receipt_path.is_file() {
+            fs::read_to_string(&receipt_path)
+                .ok()
+                .and_then(|s| s.split_whitespace().next().map(str::to_string))
+                .is_some_and(|expected| verify_existing_file_sha(&dylib_dest, Some(&expected)))
+        } else {
+            true
+        };
+        if receipt_ok {
+            return Ok(dylib_dest);
+        }
     }
 
     let client = reqwest::Client::builder()
@@ -1626,6 +1637,13 @@ pub async fn install_onnx_runtime(paths: &AppPaths) -> Result<PathBuf> {
     }
 
     extract_runtime_dylib(&archive, spec, &runtime_dir)?;
+    if let Ok(dylib_bytes) = fs::read(&dylib_dest) {
+        let dylib_sha = sha256_hex(&dylib_bytes);
+        let _ = atomic_write_bytes(
+            &receipt_path,
+            format!("{dylib_sha}  {}\n", spec.dylib_name).as_bytes(),
+        );
+    }
     Ok(dylib_dest)
 }
 

@@ -1,5 +1,5 @@
 //! Universal multi-host MCP plugin, skill, and rule installer with compile-time embedded assets
-//! and safe non-destructive atomic JSON/JSONC/TOML merging across all 6 major AI coding hosts.
+//! and safe non-destructive atomic JSON/JSONC/TOML merging across all 9 major AI coding hosts.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

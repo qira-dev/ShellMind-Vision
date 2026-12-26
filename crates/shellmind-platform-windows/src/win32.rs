@@ -1,6 +1,5 @@
 #![allow(unsafe_code)]
 
-use std::ffi::CStr;
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -1030,35 +1029,60 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
 }
 
 /// Returns true when the clipboard carries a password-manager concealment marker registered
-/// via `RegisterClipboardFormatA` (`ExcludeClipboardContentFromMonitorProcessing` or
-/// `CanIncludeInClipboardHistory`). Content bytes are never opened or copied.
+/// via `RegisterClipboardFormatA`:
+/// - `ExcludeClipboardContentFromMonitorProcessing`: presence always marks content concealed.
+/// - `CanIncludeInClipboardHistory`: per Microsoft's Cloud Clipboard spec this is a `DWORD`
+///   where `0` disallows history (concealed) and `1` allows history (not concealed).
+/// Only the marker format/flag is inspected; clipboard text/image bytes are never copied.
 pub fn clipboard_has_concealed_marker() -> bool {
+    use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatA,
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatA,
     };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    const MARKERS: [&CStr; 2] = [
-        c"ExcludeClipboardContentFromMonitorProcessing",
-        c"CanIncludeInClipboardHistory",
-    ];
     unsafe {
-        let formats: Vec<u32> = MARKERS
-            .iter()
-            .map(|name| RegisterClipboardFormatA(PCSTR(name.as_ptr().cast())))
-            .collect();
-        if formats.contains(&0) {
+        let exclude_fmt = RegisterClipboardFormatA(PCSTR(
+            c"ExcludeClipboardContentFromMonitorProcessing"
+                .as_ptr()
+                .cast(),
+        ));
+        let history_fmt =
+            RegisterClipboardFormatA(PCSTR(c"CanIncludeInClipboardHistory".as_ptr().cast()));
+        if exclude_fmt == 0 && history_fmt == 0 {
             return false;
         }
-        // IsClipboardFormatAvailable works without opening the clipboard; the explicit
-        // open/close pair keeps behavior uniform across Windows versions.
         if OpenClipboard(None).is_err() {
             return false;
         }
-        let present = formats
-            .iter()
-            .any(|f| IsClipboardFormatAvailable(*f).is_ok());
+
+        let mut concealed = false;
+        if exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok() {
+            concealed = true;
+        } else if history_fmt != 0 && IsClipboardFormatAvailable(history_fmt).is_ok() {
+            if let Ok(handle) = GetClipboardData(history_fmt) {
+                let hmem = HGLOBAL(handle.0);
+                let size = GlobalSize(hmem);
+                if size >= std::mem::size_of::<u32>() {
+                    let ptr = GlobalLock(hmem);
+                    if !ptr.is_null() {
+                        let dword = std::ptr::read_unaligned(ptr.cast::<u32>());
+                        let _ = GlobalUnlock(hmem);
+                        concealed = dword == 0;
+                    } else {
+                        concealed = true;
+                    }
+                } else {
+                    concealed = true;
+                }
+            } else {
+                concealed = true;
+            }
+        }
+
         let _ = CloseClipboard();
-        present
+        concealed
     }
 }
 
