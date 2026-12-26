@@ -507,7 +507,74 @@ pub struct A11yInvokeNodeArgs {
     pub dry_run: bool,
 }
 
-/// Returns all 32 canonical MCP tool definitions with compile-time `schemars` schemas.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveStreamTimelineArgs {
+    /// Maximum number of recent temporal events to return (default 32, max 256).
+    #[serde(default = "default_timeline_limit")]
+    pub limit: usize,
+    /// Optional stage-timing diagnostics in microseconds.
+    #[serde(default)]
+    pub include_timings: bool,
+}
+
+fn default_timeline_limit() -> usize {
+    32
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeVideoTimelineArgs {
+    /// Path to a local video file (validated against traversal and symlink escape).
+    pub file_path: String,
+    /// Maximum decoded frames returned in this call (clamped to hard DoS ceiling).
+    #[serde(default = "default_video_max_frames")]
+    pub max_frames: u64,
+    /// Optional pagination cursor (`pts_ns`) from a previous truncated call.
+    pub start_after_pts_ns: Option<u64>,
+    /// Optional wall-time decode budget in milliseconds (default 25000).
+    #[serde(default = "default_video_wall_time_ms")]
+    pub max_wall_time_ms: u64,
+}
+
+fn default_video_max_frames() -> u64 {
+    300
+}
+
+fn default_video_wall_time_ms() -> u64 {
+    25_000
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetEvidenceCropArgs {
+    /// SHA-256 hex hash of the lossless PNG evidence crop.
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyActionProofArgs {
+    /// Content hash recorded before the action was executed.
+    pub pre_hash: String,
+    /// Optional content hash recorded after the action settled.
+    pub post_hash: Option<String>,
+    /// Whether the active window changed during or after the action.
+    #[serde(default)]
+    pub active_window_changed: bool,
+    /// Whether coherent motion was observed during a drag action.
+    #[serde(default)]
+    pub observed_motion_during_drag: bool,
+    /// Whether the screen reached `StabilityState::Settled` before timeout.
+    #[serde(default = "default_settled")]
+    pub settled: bool,
+}
+
+fn default_settled() -> bool {
+    true
+}
+
+/// Returns all 36 canonical MCP tool definitions with compile-time `schemars` schemas.
 pub fn all_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         // Category A (4)
@@ -709,6 +776,31 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: schema_value::<EmptyArgs>(),
             annotations: READ_ONLY,
         },
+        // Category H — v5 Temporal, Video & Evidence (4)
+        ToolDefinition {
+            name: "observe_stream_timeline".into(),
+            description: "Inspect the live temporal stream capabilities, stability state, and recent change events.".into(),
+            input_schema: schema_value::<ObserveStreamTimelineArgs>(),
+            annotations: READ_ONLY,
+        },
+        ToolDefinition {
+            name: "decode_video_timeline".into(),
+            description: "Validate a local video file path and report available pure-Rust/HW decoder backends, DoS bounds, and timeline cursor metadata.".into(),
+            input_schema: schema_value::<DecodeVideoTimelineArgs>(),
+            annotations: READ_ONLY,
+        },
+        ToolDefinition {
+            name: "get_evidence_crop".into(),
+            description: "Look up metadata for a lossless PNG evidence crop by SHA-256 hash.".into(),
+            input_schema: schema_value::<GetEvidenceCropArgs>(),
+            annotations: READ_ONLY,
+        },
+        ToolDefinition {
+            name: "verify_action_proof".into(),
+            description: "Verify closed-loop post-action ROI change against v5 ActionProof timing and delta thresholds.".into(),
+            input_schema: schema_value::<VerifyActionProofArgs>(),
+            annotations: READ_ONLY,
+        },
     ]
 }
 
@@ -721,7 +813,7 @@ mod tests {
     #[test]
     fn all_32_tools_have_non_empty_typed_schemas() {
         let tools = all_tool_definitions();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 36);
         for tool in &tools {
             assert_ne!(tool.name, "");
             assert_ne!(tool.description, "");
@@ -736,12 +828,12 @@ mod tests {
     #[test]
     fn all_32_tools_declare_accurate_mcp_annotations() {
         let tools = all_tool_definitions();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 36);
         let by_name: BTreeMap<&str, ToolAnnotations> = tools
             .iter()
             .map(|tool| (tool.name.as_str(), tool.annotations))
             .collect();
-        assert_eq!(by_name.len(), 32, "tool names must be unique");
+        assert_eq!(by_name.len(), 36, "tool names must be unique");
 
         let expect = |names: &[&str], expected: ToolAnnotations, label: &str| {
             for name in names {
@@ -772,6 +864,10 @@ mod tests {
             "clipboard_read",
             "deep_a11y_tree",
             "doctor",
+            "observe_stream_timeline",
+            "decode_video_timeline",
+            "get_evidence_crop",
+            "verify_action_proof",
         ];
         let provisioning_tools = ["ensure_language"];
         let state_change_tools = [
@@ -807,7 +903,7 @@ mod tests {
             .chain(mutating_tools.iter())
             .copied()
             .collect();
-        assert_eq!(classified.len(), 32);
+        assert_eq!(classified.len(), 36);
         assert_eq!(
             by_name.keys().copied().collect::<BTreeSet<_>>(),
             classified,

@@ -11,6 +11,7 @@ pub mod motion;
 pub mod proof;
 pub mod ring;
 pub mod stability;
+pub mod video;
 
 pub use delta::{
     BLINK_CARET_MAX_H_PX, BLINK_CARET_MAX_W_PX, DIRTY_MERGE_MAX_WASTE_RATIO, FrameLayout,
@@ -26,3 +27,10 @@ pub use ring::{
     TemporalRingBuffer,
 };
 pub use stability::{DEFAULT_SETTLE_QUIET_NS, StabilityGate};
+pub use video::{
+    DEFAULT_MAX_VIDEO_FRAMES, DEFAULT_MAX_VIDEO_HEIGHT, DEFAULT_MAX_VIDEO_MEMORY_BYTES,
+    DEFAULT_MAX_VIDEO_WALL_TIME_MS, DEFAULT_MAX_VIDEO_WIDTH, DecodedVideoFrame,
+    MetadataPassthroughDecoder, PtsReorderQueue, VideoCodec, VideoDecodeError, VideoDecodeLimits,
+    VideoDecoder, VideoPacket, VideoTimelineReport, available_video_backends, check_video_limits,
+    decode_video_timeline_with_limits, validate_video_path_safe,
+};

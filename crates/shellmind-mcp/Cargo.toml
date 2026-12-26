@@ -28,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 shellmind-core.workspace = true
 shellmind-platform.workspace = true
+shellmind-temporal.workspace = true
 shellmind-vision.workspace = true
 subtle.workspace = true
 tokio.workspace = true

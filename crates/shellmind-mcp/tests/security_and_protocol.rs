@@ -143,7 +143,7 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     let init_json: Value = init_resp.json().await.unwrap();
     assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
 
-    // 2. tools/list returns all 32 tools with typed schemas
+    // 2. tools/list returns all 36 tools with typed schemas
     let list_json: Value = rpc(json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -155,7 +155,7 @@ async fn end_to_end_mcp_protocol_observe_fill_act_diff_and_password_masking() {
     .await
     .unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 36);
 
     // 3. Batch JSON-RPC request
     let batch_json: Value = rpc(json!([

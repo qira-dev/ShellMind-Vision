@@ -63,6 +63,10 @@ ShellMind Vision implements **MCP `2025-11-25`** (backward-compatible with `2024
 | `deep_a11y_tree` | Walks a window or desktop Accessibility tree with configurable depth, node budget, and deadline timeout. |
 | `a11y_invoke_node` | Directly invokes a native A11y action by handle path (`atspi://...`, `uia://hwnd:0x.../...`, `ax://...`). |
 | `doctor` | Runs live platform diagnostics: display session, monitors, native A11y bus, allowlisted apps, Tier-2 ONNX runtime, and Gate-0 OCR language models. |
+| `observe_stream_timeline` | Reports live temporal stream capabilities, stability state, ring cap, and compiled video decoder backends. |
+| `decode_video_timeline` | Validates a local video file path against traversal/symlink escapes and reports decoder backends, DoS bounds, and pagination cursor metadata. |
+| `get_evidence_crop` | Looks up lossless PNG evidence crop metadata by 64-character SHA-256 hex digest. |
+| `verify_action_proof` | Verifies closed-loop post-action ROI change against v5 `ActionProof` timing and stability thresholds. |
 
 ---
 

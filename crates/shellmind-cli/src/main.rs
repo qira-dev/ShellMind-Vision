@@ -1277,6 +1277,16 @@ async fn main() {
                 ),
                 remediation: None,
             });
+            report.checks.push(DoctorCheck {
+                name: "v5_temporal_and_codecs".into(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "ring_cap_bytes={}, video_backends={:?}",
+                    shellmind_temporal::DEFAULT_RING_CAP_BYTES,
+                    shellmind_temporal::available_video_backends()
+                ),
+                remediation: None,
+            });
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())

@@ -1,0 +1,30 @@
+# Maintainer: ShellMind Contributors
+pkgname=shellmind-vision
+pkgver=4.0.0
+pkgrel=1
+pkgdesc="Pure-Rust MCP desktop perception, OCR, and temporal verification engine"
+arch=('x86_64' 'aarch64')
+url="https://github.com/qira-dev/ShellMind-Vision"
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc')
+makedepends=('rust' 'cargo')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "ShellMind-Vision-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --locked -p shellmind-cli
+}
+
+check() {
+  cd "ShellMind-Vision-${pkgver}"
+  cargo test --workspace --locked
+}
+
+package() {
+  cd "ShellMind-Vision-${pkgver}"
+  install -Dm755 "target/release/shellmind-vision" "${pkgdir}/usr/bin/shellmind-vision"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

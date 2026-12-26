@@ -9,7 +9,14 @@ repository.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Pure-Rust temporal ring buffer, move/dirty compositor, motion vectors, stability gate, and ActionProof verifier"
+description = "Pure-Rust temporal ring buffer, move/dirty compositor, motion vectors, stability gate, ActionProof verifier, and feature-gated video decoding"
+
+[features]
+default = []
+pure-rust-codecs = []
+hw-videotoolbox = []
+hw-vaapi = []
+hw-d3dva = []
 
 [lints]
 workspace = true

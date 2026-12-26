@@ -25,8 +25,8 @@ fn readme_and_mcp_docs_stay_synced_with_compiled_tool_and_resource_catalog() {
     let tools = all_tool_definitions();
     assert_eq!(
         tools.len(),
-        32,
-        "expected 32 compiled MCP tools in shellmind-mcp"
+        36,
+        "expected 36 compiled MCP tools in shellmind-mcp"
     );
 
     for tool in &tools {

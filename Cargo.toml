@@ -52,6 +52,7 @@ shellmind-platform-linux = { version = "4.0.0", path = "crates/shellmind-platfor
 shellmind-platform-windows = { version = "4.0.0", path = "crates/shellmind-platform-windows" }
 shellmind-platform-macos = { version = "4.0.0", path = "crates/shellmind-platform-macos" }
 shellmind-vision = { version = "4.0.0", path = "crates/shellmind-vision" }
+shellmind-temporal = { version = "4.0.0", path = "crates/shellmind-temporal" }
 shellmind-mcp = { version = "4.0.0", path = "crates/shellmind-mcp" }
 
 # Async & Runtime

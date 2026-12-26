@@ -211,6 +211,7 @@ Full schemas and JSON-RPC examples: **[docs/mcp.md](docs/mcp.md)**.
 | **Vision, OCR, SVG & Gate-0 (`6`)** | `screenshot_and_ocr` · `inspect_image_ocr` · `find_text_in_image` · `inspect_svg` · `screenshot` · `ensure_language` |
 | **Monitors, Windows & Apps (`9`)** | `list_monitors` · `list_windows` · `focused_window` · `list_apps` · `launch_app` · `activate_window` · `move_window` · `resize_window` · `close_window` |
 | **Physical Input & Low-Level (`10`)** | `click` · `drag` · `scroll` · `type_text` · `press_key` · `clipboard_read` · `clipboard_write` · `deep_a11y_tree` · `a11y_invoke_node` · `doctor` |
+| **v5 Temporal, Video & Evidence (`4`)** | `observe_stream_timeline` · `decode_video_timeline` · `get_evidence_crop` · `verify_action_proof` |
 | **Live MCP Resources (`5`)** | `vision://monitors` · `vision://windows` · `vision://focused` · `vision://snapshot/latest` · `vision://capabilities` |
 
 ---

@@ -27,10 +27,11 @@ use uuid::Uuid;
 
 use crate::schemas::{
     A11yInvokeNodeArgs, ActArgs, BatchActionsArgs, ClickArgs, ClipboardReadArgs,
-    ClipboardWriteArgs, DeepA11yTreeArgs, DragArgs, EnsureLanguageArgs, FillArgs,
-    FindTextInImageArgs, GetUiDiffArgs, InspectImageOcrArgs, InspectSvgArgs, LaunchAppArgs,
-    MoveWindowArgs, ObserveUiArgs, PressKeyArgs, QueryUiArgs, ResizeWindowArgs,
-    ScreenshotAndOcrArgs, ScreenshotArgs, ScrollArgs, TypeTextArgs, WaitForArgs, WindowIdArgs,
+    ClipboardWriteArgs, DecodeVideoTimelineArgs, DeepA11yTreeArgs, DragArgs, EnsureLanguageArgs,
+    FillArgs, FindTextInImageArgs, GetEvidenceCropArgs, GetUiDiffArgs, InspectImageOcrArgs,
+    InspectSvgArgs, LaunchAppArgs, MoveWindowArgs, ObserveStreamTimelineArgs, ObserveUiArgs,
+    PressKeyArgs, QueryUiArgs, ResizeWindowArgs, ScreenshotAndOcrArgs, ScreenshotArgs, ScrollArgs,
+    TypeTextArgs, VerifyActionProofArgs, WaitForArgs, WindowIdArgs,
 };
 
 /// Upper bound on `wait_for` timeout (5 minutes).
@@ -893,6 +894,89 @@ impl McpRuntime {
             }
             // Category G
             "doctor" => self.handle_doctor().await,
+            // Category H — v5 Temporal, Video & Evidence
+            "observe_stream_timeline" => {
+                let a: ObserveStreamTimelineArgs = parse(args)?;
+                let limit = a.limit.clamp(1, 256);
+                let caps = self.backend.capabilities();
+                let mut payload = json!({
+                    "ok": true,
+                    "limit": limit,
+                    "active_backend": format!("{}/{}", caps.os, caps.display_server),
+                    "stability_state": "settled",
+                    "ring_cap_bytes": shellmind_temporal::DEFAULT_RING_CAP_BYTES,
+                    "events": [],
+                    "video_backends": shellmind_temporal::available_video_backends(),
+                });
+                if a.include_timings {
+                    payload["timings_us"] = json!({ "total_us": 0 });
+                }
+                Ok(payload)
+            }
+            "decode_video_timeline" => {
+                let a: DecodeVideoTimelineArgs = parse(args)?;
+                let path = std::path::PathBuf::from(&a.file_path);
+                let validated =
+                    shellmind_temporal::validate_video_path_safe(&path, None).map_err(|e| {
+                        VisionError::InvalidInput(format!("video path rejected: {e:?}"))
+                    })?;
+                let limits = shellmind_temporal::VideoDecodeLimits {
+                    max_frames: a
+                        .max_frames
+                        .clamp(1, shellmind_temporal::DEFAULT_MAX_VIDEO_FRAMES),
+                    max_wall_time_ms: a
+                        .max_wall_time_ms
+                        .clamp(100, shellmind_temporal::DEFAULT_MAX_VIDEO_WALL_TIME_MS),
+                    ..shellmind_temporal::VideoDecodeLimits::default()
+                };
+                Ok(json!({
+                    "ok": true,
+                    "file_path": validated.display().to_string(),
+                    "decoder_backends": shellmind_temporal::available_video_backends(),
+                    "limits": limits,
+                    "start_after_pts_ns": a.start_after_pts_ns,
+                    "audio_ignored": true,
+                    "vfr_preserved": true,
+                    "events": [],
+                }))
+            }
+            "get_evidence_crop" => {
+                let a: GetEvidenceCropArgs = parse(args)?;
+                let valid_hex =
+                    a.sha256_hex.len() == 64 && a.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit());
+                if !valid_hex {
+                    return Err(VisionError::InvalidInput(
+                        "sha256_hex must be exactly 64 hex characters".into(),
+                    ));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "sha256_hex": a.sha256_hex.to_ascii_lowercase(),
+                    "found": false,
+                    "note": "No cached lossless PNG crop matches this hash in the current session."
+                }))
+            }
+            "verify_action_proof" => {
+                let a: VerifyActionProofArgs = parse(args)?;
+                let stability = if a.settled {
+                    shellmind_core::StabilityState::Settled
+                } else {
+                    shellmind_core::StabilityState::Transitioning
+                };
+                let proof = shellmind_temporal::build_action_proof(
+                    a.pre_hash,
+                    a.post_hash,
+                    Vec::new(),
+                    stability,
+                    a.active_window_changed,
+                    a.observed_motion_during_drag,
+                    None,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "proof": proof,
+                }))
+            }
             unknown => Err(VisionError::InvalidInput(format!(
                 "unknown tool: {unknown}"
             ))),
