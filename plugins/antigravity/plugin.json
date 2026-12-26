@@ -1,5 +1,24 @@
 {
   "name": "shellmind-vision",
+  "description": "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine in pure Rust (36 tools + 5 resources).",
+  "license": "Apache-2.0",
+  "keywords": [
+    "rust",
+    "mcp",
+    "mcp-server",
+    "computer-vision",
+    "ocr",
+    "onnx",
+    "svg",
+    "accessibility",
+    "temporal-analysis",
+    "video-decoding",
+    "zero-copy",
+    "wayland",
+    "desktop-automation",
+    "cross-platform",
+    "gui-automation"
+  ],
   "author": {
     "name": "Qira-Dev",
     "url": "https://github.com/qira-dev/ShellMind-Vision"

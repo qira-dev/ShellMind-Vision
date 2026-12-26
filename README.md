@@ -6,9 +6,9 @@
   <img alt="ShellMind Vision" src="assets/wordmark-light.svg" width="460">
 </picture>
 
-**Deterministic Desktop Vision, 124-Language OCR, SVG Geometry & Native Accessibility MCP Engine**
+**Zero-Hallucination Desktop Perception, Temporal Video/Stream Analysis, Calibrated 124-Language OCR, 1px Contour & Occlusion DAG, SVG Geometry & Native Accessibility MCP Engine**
 
-*Replaces fragile Vision-LLM coordinate guessing and Node.js/Python/AppleScript wrappers with a single **~9.2 MiB** static Pure-Rust daemon—delivering equal native parity across **Linux** (Wayland Portals + X11 + `zbus` AT-SPI2), **Windows** (`PrintWindow`/`BitBlt` + batched COM UIA + WinRT OCR), and **macOS** (Quartz Retina + `AXUIElement` + Apple Vision OCR)—exposing **32 compile-time typed MCP tools**, **5 live resources**, silent background `@eN` UI actions, and a **3-tier script-aware 124-model OCR router**.*
+*Replaces fragile Vision-LLM coordinate guessing and Node.js/Python/AppleScript wrappers with a single static Pure-Rust daemon—delivering equal native parity across **Linux** (Wayland Portals + X11 + `zbus` AT-SPI2), **Windows** (`PrintWindow`/`BitBlt` + batched COM UIA + WinRT OCR), and **macOS** (Quartz Retina + `AXUIElement` + Apple Vision OCR)—exposing **36 compile-time typed MCP tools**, **5 live resources**, silent background `@eN` UI actions, **temporal motion/stability/ActionProof verification**, **feature-gated video decoding**, and a **3-tier BCEA-calibrated script-aware 124-model OCR router**.*
 
 [![CI](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/qira-dev/ShellMind-Vision/actions/workflows/benchmarks.yml)
@@ -16,10 +16,10 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust Edition](https://img.shields.io/badge/Rust-2024_Edition-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/OS-Linux_%7C_Windows_%7C_macOS-06B6D4.svg)](#equal-3-os-native-parity-matrix)
-[![MCP Server](https://img.shields.io/badge/MCP-32_Tools_%7C_5_Resources-purple.svg)](docs/mcp.md)
+[![MCP Server](https://img.shields.io/badge/MCP-36_Tools_%7C_5_Resources-purple.svg)](docs/mcp.md)
 [![OCR Languages](https://img.shields.io/badge/OCR-124%2B_Languages_(Gate--0)-10B981.svg)](docs/ocr-languages.md)
 
-[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (32 Tools)**](#model-context-protocol-32-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model) · [**Blueprint**](docs/BLUEPRINT.md)
+[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (36 Tools)**](#model-context-protocol-32-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model) · [**Blueprint**](docs/BLUEPRINT.md)
 
 </div>
 
@@ -326,7 +326,7 @@ See [docs/security-model.md](docs/security-model.md) and [SECURITY.md](SECURITY.
 
 ## Workspace Architecture
 
-ShellMind Vision is organized as an 8-crate Pure-Rust Cargo workspace (zero runtime Node.js, Python, PowerShell, or AppleScript dependencies; all OS integrations compile natively via Cargo):
+ShellMind Vision is organized as a **9-crate** Pure-Rust Cargo workspace (zero runtime Node.js, Python, PowerShell, or AppleScript dependencies; all OS integrations compile natively via Cargo):
 
 ```text
 ShellMind-Vision/
@@ -335,6 +335,9 @@ ShellMind-Vision/
 ├── deny.toml                          # cargo-deny v2 supply-chain license, wildcard & crates.io-only policy
 ├── .gitattributes                     # Deterministic LF line endings across Linux, macOS & Windows checkouts
 ├── install.sh / install.ps1           # Rate-limit-free redirect + SHA256SUMS.txt one-command installers
+├── Dockerfile                         # Minimal multi-stage OCI container image (`ghcr.io` ready)
+├── packaging/
+│   └── PKGBUILD                       # Arch Linux / AUR packaging manifest
 ├── Formula/
 │   └── shellmind-vision.rb            # Official Homebrew formula (macOS ARM64/Intel & Linux ARM64/x64 + completions)
 ├── .github/
@@ -366,27 +369,26 @@ ShellMind-Vision/
 │   ├── BLUEPRINT.md                   # End-to-end Pure-Rust system architecture & OS backend specification
 │   ├── PLANNING.md                    # Crate selection & milestone engineering plan
 │   ├── ROADMAP.md                     # Phased 3-OS implementation & parity roadmap
-│   ├── mcp.md                         # Complete 32-tool & 5-resource MCP 2025-11-25 reference
+│   ├── mcp.md                         # Complete 36-tool & 5-resource MCP 2025-11-25 reference
 │   ├── security-model.md              # Localhost HTTP/SSE gates, SafetyPolicy, InputGuard & OS boundary model
 │   ├── ocr-languages.md               # 3-tier script-aware OCR routing & Gate-0 124-language catalog guide
 │   └── benchmarks.md                  # Reproducible SLOs, live host measurements & CI telemetry artifacts
 └── crates/
     ├── shellmind-core/                # HiDPI coordinate algebra (`coords`), `@eN` `RefRegistry`, structural UI diff,
-    │                                  # `SafetyPolicy` password masking, RAII `InputGuard`, LRU caches & OS paths
-    ├── shellmind-platform/            # 8 async OS-agnostic platform traits + deterministic `MockPlatformBackend`
-    ├── shellmind-platform-linux/      # Wayland XDG Portals (`capture`, `portal_input` 0600 restore_token), X11 RAM/XTest,
-    │                                  # Pure-Rust `zbus` AT-SPI2 (`a11y`), Mutter/Sway/Hyprland/EWMH (`wm`), `.desktop` launcher
-    ├── shellmind-platform-windows/    # Per-Monitor DPI v2, `PrintWindow(PW_RENDERFULLCONTENT)`/`BitBlt` (`win32`),
-    │                                  # batched COM UIA + `WM_GETOBJECT` (`uia`), `SendInput` + UIPI guard, WinRT OCR (`ocr`)
-    ├── shellmind-platform-macos/      # Quartz Retina RAM capture & `CGEvent` (`quartz`), `AXUIElement` + Electron trigger (`ax`),
-    │                                  # Pure-Rust Apple Vision OCR (`vision_ocr`), TCC & `IsSecureEventInputEnabled` guards
-    ├── shellmind-vision/              # Structural SVG (`svg`: `roxmltree` + `kurbo`), RAM image codec (`preprocess`),
-    │                                  # UI contour detector (`contour`), Set-of-Mark `[eN]` (`som`), tri-layer fusion,
-    │                                  # 3-tier script-aware OCR router (`ocr/mod`, `onnx_ppocr`, `tesseract`, 124-lang `models`)
+    │                                  # v5 zero-copy frame/truth contracts (`v5`), `SafetyPolicy` masking, RAII `InputGuard`
+    ├── shellmind-platform/            # Async OS-agnostic platform & `StreamCapturer` traits + `MockPlatformBackend`
+    ├── shellmind-platform-linux/      # Wayland XDG Portals, X11 RAM/XTest, `zbus` AT-SPI2, WM, `stream_adapter`
+    ├── shellmind-platform-windows/    # Per-Monitor DPI v2, `PrintWindow`/`BitBlt`, COM UIA, WinRT OCR, `stream_adapter`
+    ├── shellmind-platform-macos/      # Quartz Retina, `AXUIElement`, Apple Vision OCR, `stream_adapter`
+    ├── shellmind-vision/              # SIMD preprocessing (`simd`), SVG (`svg`), 1px contour (`contour`),
+    │                                  # occlusion DAG (`occlusion`), BCEA calibration (`calibration`), SoM, fusion,
+    │                                  # 3-tier script-aware OCR router (`ocr/mod`, `onnx_ppocr`, `tesseract`, `models`)
+    ├── shellmind-temporal/            # Pure-Rust ring buffer (`ring`), move/dirty compositor (`delta`), SAD motion
+    │                                  # (`motion`), stability gate (`stability`), `ActionProof` (`proof`), video (`video`)
     ├── shellmind-mcp/                 # MCP 2025-11-25 server (`schemas`, `handlers`, concurrent `stdio`, `http`/SSE, `auth`)
     │   └── tests/
     │       ├── security_and_protocol.rs   # End-to-end HTTP security gates (401/403/413/415) & MCP protocol tests
-    │       └── readme_tool_sync.rs        # CI drift gate verifying all 32 tools & 5 resources stay synced with docs
+    │       └── readme_tool_sync.rs        # CI drift gate verifying all 36 tools & 5 resources stay synced with docs
     └── shellmind-cli/                 # Single binary (`shellmind-vision`): detached singleton daemon (`up`/`down`/`restart`),
                                        # rolling `logs`, `doctor`, `engine`, `lang`, `bench`, `completions` & `plugin_installer`
 ```

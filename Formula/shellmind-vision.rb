@@ -5,7 +5,7 @@
 # Verify release provenance with:
 #   gh attestation verify <archive> --repo qira-dev/ShellMind-Vision
 class ShellmindVision < Formula
-  desc "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine"
+  desc "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated OCR, and native accessibility MCP engine"
   homepage "https://github.com/qira-dev/ShellMind-Vision"
   version "4.0.0"
   license "Apache-2.0"

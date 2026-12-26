@@ -1,7 +1,7 @@
 {
   "name": "shellmind-vision",
   "version": "4.0.0",
-  "description": "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine in pure Rust (Linux, Windows, macOS).",
+  "description": "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine in pure Rust (Linux, Windows, macOS).",
   "author": {
     "name": "Qira-Dev",
     "url": "https://github.com/qira-dev/ShellMind-Vision"
@@ -13,10 +13,15 @@
     "rust",
     "mcp",
     "mcp-server",
+    "computer-vision",
     "ocr",
     "onnx",
     "svg",
     "accessibility",
+    "temporal-analysis",
+    "video-decoding",
+    "zero-copy",
+    "wayland",
     "desktop-automation",
     "cross-platform",
     "gui-automation"

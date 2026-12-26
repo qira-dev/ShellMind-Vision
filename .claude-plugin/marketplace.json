@@ -5,13 +5,13 @@
     "url": "https://github.com/qira-dev"
   },
   "metadata": {
-    "description": "Deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine in pure Rust"
+    "description": "Zero-hallucination desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine in pure Rust"
   },
   "plugins": [
     {
       "name": "shellmind-vision",
       "source": "./",
-      "description": "Pure-Rust deterministic desktop vision, 124-language OCR, SVG geometry, and native accessibility MCP engine for Linux, Windows, and macOS (32 tools + 5 resources + silent @eN A11y actions).",
+      "description": "Pure-Rust desktop perception, temporal video/stream analysis, calibrated 124-language OCR, 1px contour & occlusion DAG, SVG geometry, and native accessibility MCP engine for Linux, Windows, and macOS (36 tools + 5 resources + silent @eN A11y actions).",
       "version": "4.0.0",
       "icon": "./.claude-plugin/icon.png",
       "author": {
@@ -26,12 +26,18 @@
         "rust",
         "mcp",
         "mcp-server",
+        "computer-vision",
         "ocr",
         "onnx",
         "svg",
         "accessibility",
+        "temporal-analysis",
+        "video-decoding",
+        "zero-copy",
+        "wayland",
         "desktop-automation",
-        "cross-platform"
+        "cross-platform",
+        "gui-automation"
       ]
     }
   ]

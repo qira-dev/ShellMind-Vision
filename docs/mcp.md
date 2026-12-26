@@ -10,7 +10,7 @@ ShellMind Vision implements **MCP `2025-11-25`** (backward-compatible with `2024
 
 ---
 
-## Tool Catalog (32 Compile-Time `schemars`-Typed Tools)
+## Tool Catalog (36 Compile-Time `schemars`-Typed Tools)
 
 ### 1. Grounded Observation & State Diffing (4 Tools)
 | Tool | Description |

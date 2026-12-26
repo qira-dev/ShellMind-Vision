@@ -29,7 +29,7 @@ On a fresh install, **only English (`eng`) is active by default** so the engine 
 
 ---
 
-## 3. Tool Reference (32 Tools — 100% 3-OS Parity)
+## 3. Tool Reference (36 Tools — 100% 3-OS Parity)
 
 | Category | Tool Name | Key Parameters & Purpose |
 | :--- | :--- | :--- |

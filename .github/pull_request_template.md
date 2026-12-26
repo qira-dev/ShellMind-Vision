@@ -5,11 +5,12 @@
 ## Affected Crates / Layers
 
 - [ ] `shellmind-core` (coords, refs, diff, SafetyPolicy, InputGuard)
-- [ ] `shellmind-vision` (SVG, 3-tier OCR, Gate-0 languages, contour, SoM, fusion)
+- [ ] `shellmind-vision` (SVG, SIMD, BCEA 3-tier OCR, Gate-0 languages, 1px contour, occlusion DAG, SoM, fusion)
+- [ ] `shellmind-temporal` (ring buffer, move/dirty compositor, motion vectors, stability gate, ActionProof, feature-gated video decoding)
 - [ ] `shellmind-platform-linux`
 - [ ] `shellmind-platform-windows`
 - [ ] `shellmind-platform-macos`
-- [ ] `shellmind-mcp` (32 tools / 5 resources / HTTP / SSE / stdio)
+- [ ] `shellmind-mcp` (36 tools / 5 resources / HTTP / SSE / stdio)
 - [ ] `shellmind-cli` (daemon, plugin installer, bench, completions)
 - [ ] Docs / CI / Packaging
 
