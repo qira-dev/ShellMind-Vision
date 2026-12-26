@@ -325,7 +325,7 @@ impl FrameThumbnail {
                 count += 1;
             }
         }
-        (count > 0).then(|| sum as f64 / count as f64)
+        (count > 0).then_some(sum as f64 / count as f64)
     }
 }
 
