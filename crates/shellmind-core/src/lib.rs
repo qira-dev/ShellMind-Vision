@@ -12,6 +12,7 @@ pub mod model;
 pub mod paths;
 pub mod policy;
 pub mod refs;
+pub mod v5;
 
 pub use audit::{AuditEvent, AuditLogger};
 pub use cache::{CacheKey, FileOcrCache, FrameCache, sha256_hex};
@@ -34,3 +35,10 @@ pub use policy::{
     normalize_chord_str, read_regular_file_bounded, validate_regular_file,
 };
 pub use refs::{ElementFingerprint, RefEntry, RefRegistry};
+pub use v5::{
+    ActionOutcome, ActionProof, AlphaMode, ColorSpace, ConflictRecord,
+    DEFAULT_CLICKABLE_VISIBLE_RATIO, DEFAULT_TOCTOU_TOLERANCE_RATIO, ElementSourceV5, EvidenceCrop,
+    FrameMeta, FrameView, MAX_SINGLE_FRAME_BYTES, MotionVector, OcclusionEdge, OcrCandidate,
+    PixelBuffer, PixelFormat, StabilityState, TemporalEvent, VerificationVerdict, ZOrderConfidence,
+    is_valid_sha256_hex,
+};

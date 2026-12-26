@@ -15,7 +15,7 @@ use crate::{
     A11yAction, A11yWalkOptions, A11yWalkResult, AccessibilityProvider, AppLauncher, CaptureTarget,
     ClickKind, ClipboardContent, ClipboardProvider, InputInjector, KeyChord, Modifier,
     MonitorProvider, MouseButton, NativeOcrEngine, PlatformBackend, PlatformCapabilities,
-    ScreenCapturer, WindowManager,
+    ScreenCapturer, StreamCapabilities, StreamCapturer, StreamFrame, WindowManager,
 };
 
 /// Deterministic in-memory [`PlatformBackend`] simulating 2 monitors (1x primary + 1.5x HiDPI
@@ -855,5 +855,73 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn mock_stream_capturer_emits_deterministic_frames() {
+        use shellmind_core::{AlphaMode, ColorSpace, FrameMeta, PixelBuffer, PixelFormat};
+
+        let meta = FrameMeta {
+            width: 8,
+            height: 8,
+            stride_bytes: 32,
+            pixel_format: PixelFormat::Rgba8Unorm,
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+            color_space_verified: true,
+            presentation_ns: 100,
+            present_is_synthetic: false,
+            rotation_deg: 0,
+            dpi_scale_x: 1000,
+            dpi_scale_y: 1000,
+            frame_epoch: 1,
+            compression_suspect: false,
+        };
+        let buf = PixelBuffer::new(meta, std::sync::Arc::from(vec![0u8; 8 * 8 * 4])).unwrap();
+        let frame = StreamFrame {
+            buffer: buf,
+            move_rects: vec![],
+            dirty_rects: vec![PhysicalRect::new(0, 0, 4, 4)],
+        };
+        let stream = MockStreamCapturer::new(vec![frame]);
+        assert!(stream.stream_capabilities().supports_dirty_rects);
+        assert!(stream.next_frame(100).await.unwrap().is_some());
+        assert!(stream.next_frame(100).await.unwrap().is_none());
+    }
+}
+
+/// Deterministic in-memory [`StreamCapturer`] for CI tests of temporal pipelines.
+#[derive(Debug)]
+pub struct MockStreamCapturer {
+    frames: RwLock<std::collections::VecDeque<StreamFrame>>,
+    capabilities: StreamCapabilities,
+}
+
+impl MockStreamCapturer {
+    /// Creates a new mock stream yielding `frames` in FIFO order.
+    #[must_use]
+    pub fn new(frames: impl IntoIterator<Item = StreamFrame>) -> Self {
+        Self {
+            frames: RwLock::new(frames.into_iter().collect()),
+            capabilities: StreamCapabilities {
+                active_backend: "mock_stream".into(),
+                supports_hdr: true,
+                supports_move_rects: true,
+                supports_dirty_rects: true,
+                supports_zero_copy: true,
+                supports_explicit_sync: true,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl StreamCapturer for MockStreamCapturer {
+    fn stream_capabilities(&self) -> StreamCapabilities {
+        self.capabilities.clone()
+    }
+
+    async fn next_frame(&self, _timeout_ms: u64) -> Result<Option<StreamFrame>> {
+        Ok(self.frames.write().pop_front())
     }
 }

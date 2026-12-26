@@ -8,10 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shellmind_core::{
     A11yNode, AppInfo, CapturedFrame, DoctorReport, ElementFingerprint, LogicalPoint, LogicalRect,
-    MonitorInfo, NativeHandle, OcrBlock, Result, WindowInfo,
+    MonitorInfo, NativeHandle, OcrBlock, PhysicalPoint, PhysicalRect, PixelBuffer, Result,
+    WindowInfo,
 };
 
-pub use mock::MockPlatformBackend;
+pub use mock::{MockPlatformBackend, MockStreamCapturer};
 
 /// Structured capability advertisement returned by each platform backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -151,6 +152,39 @@ pub trait WindowManager: Send + Sync {
 #[async_trait]
 pub trait ScreenCapturer: Send + Sync {
     async fn capture(&self, target: CaptureTarget) -> Result<CapturedFrame>;
+}
+
+/// Capabilities advertised by an optional zero-copy [`StreamCapturer`] backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StreamCapabilities {
+    pub active_backend: String,
+    pub supports_hdr: bool,
+    pub supports_move_rects: bool,
+    pub supports_dirty_rects: bool,
+    pub supports_zero_copy: bool,
+    pub supports_explicit_sync: bool,
+}
+
+/// Hardware-reported copied-region delta (always applied strictly before `dirty_rects`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct MoveRect {
+    pub src_point: PhysicalPoint,
+    pub dst_rect: PhysicalRect,
+}
+
+/// Single streamed zero-copy frame paired with hardware delta rects and timestamps.
+#[derive(Debug, Clone)]
+pub struct StreamFrame {
+    pub buffer: PixelBuffer,
+    pub move_rects: Vec<MoveRect>,
+    pub dirty_rects: Vec<PhysicalRect>,
+}
+
+/// Optional continuous stream capture interface alongside single-shot [`ScreenCapturer`].
+#[async_trait]
+pub trait StreamCapturer: Send + Sync {
+    fn stream_capabilities(&self) -> StreamCapabilities;
+    async fn next_frame(&self, timeout_ms: u64) -> Result<Option<StreamFrame>>;
 }
 
 #[async_trait]
