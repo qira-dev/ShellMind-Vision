@@ -2,6 +2,7 @@
 //! dedicated MTA COM UIA, `SendInput` Unicode + UIPI guard, WinRT `Windows.Media.Ocr`, Start Menu launcher).
 
 pub mod mapping;
+pub mod stream_adapter;
 
 #[cfg(target_os = "windows")]
 pub mod ocr;

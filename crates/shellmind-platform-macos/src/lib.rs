@@ -3,6 +3,7 @@
 //! with RAII `InputGuard`, Apple Vision OCR via `objc2-vision`, TCC & Secure Input guards).
 
 pub mod mapping;
+pub mod stream_adapter;
 
 #[cfg(target_os = "macos")]
 pub mod ax;
