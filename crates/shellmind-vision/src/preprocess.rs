@@ -66,9 +66,38 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage> {
         .map_err(|e| VisionError::InvalidInput(format!("failed to decode image: {e}")))
 }
 
-/// Converts a `CapturedFrame` into an `RgbaImage`.
+/// Zero-copy validated slice borrow over a `CapturedFrame`'s RGBA bytes (avoids ~33 MiB 4K clone).
+///
+/// # Errors
+///
+/// Returns [`VisionError::Internal`] if `frame.rgba.len()` does not match `width * height * 4`.
+pub fn frame_rgba_slice(frame: &CapturedFrame) -> Result<&[u8]> {
+    let expected = usize::try_from(frame.width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(frame.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            VisionError::PayloadTooLarge("frame RGBA dimensions overflow usize".into())
+        })?;
+    if frame.rgba.len() != expected {
+        return Err(VisionError::Internal(format!(
+            "invalid RGBA buffer length {} for {}x{} (expected {expected})",
+            frame.rgba.len(),
+            frame.width,
+            frame.height
+        )));
+    }
+    Ok(&frame.rgba)
+}
+
+/// Converts a `CapturedFrame` into an owned `RgbaImage`.
 pub fn frame_to_rgba(frame: &CapturedFrame) -> Result<RgbaImage> {
-    RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()).ok_or_else(|| {
+    let raw = frame_rgba_slice(frame)?;
+    RgbaImage::from_raw(frame.width, frame.height, raw.to_vec()).ok_or_else(|| {
         VisionError::Internal(format!(
             "invalid RGBA buffer length {} for {}x{}",
             frame.rgba.len(),

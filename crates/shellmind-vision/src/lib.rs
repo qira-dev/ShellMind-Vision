@@ -5,6 +5,7 @@ pub mod contour;
 pub mod fusion;
 pub mod ocr;
 pub mod preprocess;
+pub mod simd;
 pub mod som;
 pub mod svg;
 
@@ -27,8 +28,15 @@ pub use ocr::{
 };
 pub use preprocess::{
     DARK_MODE_MEDIAN_LUMA_THRESHOLD, OcrPreprocessResult, SMALL_CROP_MAX_DIM,
-    SMALL_CROP_UPSCALE_FACTOR, decode_image_bytes, encode_rgba, frame_to_rgba, load_image_file,
-    preprocess_for_ocr, preprocess_for_tesseract, rec709_saturation_channel, unsharp_mask_3x3,
+    SMALL_CROP_UPSCALE_FACTOR, decode_image_bytes, encode_rgba, frame_rgba_slice, frame_to_rgba,
+    load_image_file, preprocess_for_ocr, preprocess_for_tesseract, rec709_saturation_channel,
+    unsharp_mask_3x3,
+};
+pub use simd::{
+    Align64, DIRTY_TILE_SIZE, SCRGB_SDR_WHITE_203_NITS, SimdLevel, active_simd_level,
+    bgra_row_to_luma, diff_dirty_tiles_16x16, frame_to_luma_into, pq_10bit_to_nits_lut,
+    rgb_to_luma_bt709_q16, rgba_row_to_luma, sanitize_scrgb_channel, srgb_to_linear_u16_lut,
+    tile_hash_64,
 };
 pub use som::{render_som_overlay, render_som_overlay_png};
 pub use svg::{
