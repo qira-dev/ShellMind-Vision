@@ -18,4 +18,7 @@ Inspect live UI state, static raster images, and SVG documents deterministically
    - **Static image file(s) on disk:** Call `inspect_image_ocr` (`{"file_path": "/abs/path.png"}` or batch `{"file_paths": [...]}`).
    - **Locate exact button/label coordinates:** Call `find_text_in_image({"file_path": "/abs/path.png", "query": "Submit"})` to get exact word-span `match_bbox` and `match_center`.
    - **SVG file inspection:** Call `inspect_svg({"file_path": "/abs/path.svg", "include_shapes": true})` for exact `roxmltree` + `kurbo` `viewBox`-mapped `<text>` and shape coordinates.
-3. **Verify Output:** Always check `ok: true` and `isError: false`. Never treat `OCR_ENGINE_FAILED` or permission errors as an empty screen; call `doctor` to diagnose missing permissions or models.
+   - **Live stream / stability inspection:** Call `observe_stream_timeline({"limit": 32, "include_timings": true})` for stream capabilities, ring buffer cap, stability state, and available video decoder backends.
+   - **Video file timeline inspection:** Call `decode_video_timeline({"file_path": "/abs/path.mp4"})` for traversal/symlink-safe validation, DoS bounds, VFR PTS metadata, and pagination cursors.
+   - **Evidence crop lookup:** Call `get_evidence_crop({"sha256_hex": "<64-hex>"})` when low-confidence or conflicting OCR requires checking the lossless PNG crop metadata.
+3. **Verify Output:** Always check `ok: true` and `isError: false`. Never treat `OCR_ENGINE_FAILED` or permission errors as an empty screen; call `doctor` to diagnose missing permissions, models, or codec backends.

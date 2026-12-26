@@ -97,4 +97,5 @@ English (`eng`) is the **only default language** on a fresh install so startup s
 
 1. **Verify `ok` and `isError`:** Always inspect error codes (`OCR_ENGINE_FAILED`, `PERMISSION_DENIED_ACCESSIBILITY`, `PERMISSION_DENIED_SCREEN_RECORDING`, `ELEVATION_REQUIRED_UIPI`, `SECURE_INPUT_ACTIVE`, `SCREEN_LOCKED`). Run `doctor` if an OS permission or security boundary blocks execution.
 2. **No Blind Retries on Timeout:** If a mutating action times out with unknown state, call `observe_ui` or `get_ui_diff` first before deciding whether to retry.
-3. **Post-Action Diff Verification:** Pass `verify: true` on `act`/`fill` or follow mutating actions with `get_ui_diff` / `observe_ui` to prove the UI state changed as expected.
+3. **Post-Action Diff & ActionProof Verification:** Pass `verify: true` on `act`/`fill` or follow mutating actions with `get_ui_diff` / `verify_action_proof` / `observe_ui` to prove the UI state changed as expected.
+4. **v5 Temporal, Video & Evidence Tools:** Use `observe_stream_timeline` for live stream/stability state, `decode_video_timeline` for DoS-bounded/path-validated video timelines (VFR PTS + IDR recovery), and `get_evidence_crop` to retrieve lossless PNG evidence crop metadata by SHA-256 digest when OCR/fusion reports low confidence or conflict.

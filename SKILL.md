@@ -48,7 +48,8 @@ On a fresh install, **only English (`eng`) is active by default** so the engine 
 | | `screenshot` | Captures desktop/monitor/window/region directly in RAM (`png`/`jpeg`/`webp`). |
 | **Windows & Apps** | `list_monitors`, `list_windows`, `focused_window`, `list_apps`, `launch_app`, `activate_window`, `move_window`, `resize_window`, `close_window` | Multi-monitor HiDPI topology, window control (Wayland GNOME/Sway/Hyprland, X11, Win32, macOS AX), and allowlisted app launching. |
 | **Raw Input** | `click`, `drag`, `scroll`, `type_text`, `press_key` | Bounded pointer & lossless Unicode keyboard injection (`Mod+` auto-maps to `Cmd+` on macOS, `Ctrl+` on Linux/Windows) protected by RAII `InputGuard`. |
-| **Direct A11y & Clipboard** | `deep_a11y_tree`, `a11y_invoke_node`, `clipboard_read`, `clipboard_write`, `doctor` | Direct bounded OS accessibility tree traversal/invocation (backward-compatible aliases `deep_atspi_tree` / `atspi_invoke_node`), bounded clipboard, and live diagnostics. |
+| **Direct A11y & Clipboard** | `deep_a11y_tree`, `a11y_invoke_node`, `clipboard_read`, `clipboard_write`, `doctor` | Direct bounded OS accessibility tree traversal/invocation (backward-compatible aliases `deep_atspi_tree` / `atspi_invoke_node`), bounded clipboard, and live diagnostics (including `v5_temporal_and_codecs`). |
+| **v5 Temporal, Video & Evidence** | `observe_stream_timeline`, `decode_video_timeline`, `get_evidence_crop`, `verify_action_proof` | Live stream capabilities & stability state, safe-path/DoS-bounded video decoding metadata (VFR PTS + IDR recovery), SHA-256 lossless PNG evidence crop lookup, and closed-loop `ActionProof` verification. |
 
 ---
 
@@ -56,4 +57,5 @@ On a fresh install, **only English (`eng`) is active by default** so the engine 
 
 1. **Always Check `ok` and `isError`:** Never treat `OCR_ENGINE_FAILED`, `PERMISSION_DENIED_ACCESSIBILITY`, `PERMISSION_DENIED_SCREEN_RECORDING`, `ELEVATION_REQUIRED_UIPI`, `SECURE_INPUT_ACTIVE`, or `SCREEN_LOCKED` as an empty screen. Run `doctor` for remediation hints.
 2. **Never Blindly Retry Unknown Timeout State:** If a mutating action returns a timeout error, call `observe_ui` or `get_ui_diff` first to confirm whether the action took effect before retrying.
-3. **Verify State After Actions:** Use `verify: true` on `act`/`fill` or follow up with `get_ui_diff` / `observe_ui` to prove the UI transitioned as expected.
+3. **Verify State After Actions:** Use `verify: true` on `act`/`fill` or follow up with `get_ui_diff` / `verify_action_proof` / `observe_ui` to prove the UI transitioned as expected.
+4. **Calibrated Abstention Over Guessing:** When source pixels lack sufficient evidence (blur, compression, occlusion), respect abstention/conflict outputs and inspect the lossless PNG evidence crop (`get_evidence_crop`) rather than guessing.

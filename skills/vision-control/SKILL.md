@@ -15,4 +15,4 @@ Automate desktop applications reliably across **Linux, Windows, and macOS** with
    - Enter text with `fill({"ref": "@eN", "text": "...", "background": true, "verify": true})`.
    - For multi-step forms, chain steps via `batch_actions` and wait for UI state transitions with `wait_for` instead of blind sleeps.
 4. **Fallback to Exact Coordinates Only When Needed:** For canvas/custom-drawn apps without accessibility nodes, pass `include_som_image: true` to `observe_ui` (or call `find_text_in_image`) to obtain exact `logical_center` coordinates, then invoke `click`, `type_text`, or `press_key` (`Mod+` auto-maps to `Cmd+` on macOS and `Ctrl+` on Linux/Windows).
-5. **Verify State After Action:** Always confirm the UI transitioned via `verify: true`, `get_ui_diff`, or a follow-up `observe_ui`. Never retry a timed-out mutating action before inspecting state.
+5. **Verify State After Action:** Always confirm the UI transitioned via `verify: true`, `get_ui_diff`, `verify_action_proof`, or a follow-up `observe_ui` (use `observe_stream_timeline` to check stream stability state). Never retry a timed-out mutating action before inspecting state.
