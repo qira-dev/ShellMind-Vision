@@ -1,5 +1,6 @@
 //! Pure-Rust Linux native backend (`Wayland` / `X11` / `GNOME Mutter` / `Hyprland` / `AT-SPI2` D-Bus / `XTest`).
 
+#[cfg(target_os = "linux")]
 pub mod stream_adapter;
 
 #[cfg(target_os = "linux")]
