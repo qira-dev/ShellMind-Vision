@@ -1033,6 +1033,7 @@ pub async fn launch_allowlisted_app(app_id: &str, timeout_ms: u64) -> Result<Win
 /// - `ExcludeClipboardContentFromMonitorProcessing`: presence always marks content concealed.
 /// - `CanIncludeInClipboardHistory`: per Microsoft's Cloud Clipboard spec this is a `DWORD`
 ///   where `0` disallows history (concealed) and `1` allows history (not concealed).
+///
 /// Only the marker format/flag is inspected; clipboard text/image bytes are never copied.
 pub fn clipboard_has_concealed_marker() -> bool {
     use windows::Win32::Foundation::HGLOBAL;
@@ -1066,12 +1067,12 @@ pub fn clipboard_has_concealed_marker() -> bool {
                 let size = GlobalSize(hmem);
                 if size >= std::mem::size_of::<u32>() {
                     let ptr = GlobalLock(hmem);
-                    if !ptr.is_null() {
+                    if ptr.is_null() {
+                        concealed = true;
+                    } else {
                         let dword = std::ptr::read_unaligned(ptr.cast::<u32>());
                         let _ = GlobalUnlock(hmem);
                         concealed = dword == 0;
-                    } else {
-                        concealed = true;
                     }
                 } else {
                     concealed = true;

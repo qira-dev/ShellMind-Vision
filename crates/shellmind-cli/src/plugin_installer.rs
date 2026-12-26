@@ -421,11 +421,7 @@ pub fn uninstall_from_hosts_in(
     }
 
     let cache = cache_dir.map(|dir| {
-        let removed = if purge_cache {
-            remove_dir_if_exists(dir, dry_run)
-        } else {
-            false
-        };
+        let removed = purge_cache && remove_dir_if_exists(dir, dry_run);
         json!({
             "kind": "cache",
             "path": dir.display().to_string(),
