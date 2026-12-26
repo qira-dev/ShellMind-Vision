@@ -1,0 +1,21 @@
+[package]
+name = "shellmind-temporal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust temporal ring buffer, move/dirty compositor, motion vectors, stability gate, and ActionProof verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+shellmind-core.workspace = true
+shellmind-platform.workspace = true
