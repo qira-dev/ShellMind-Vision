@@ -811,7 +811,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_32_tools_have_non_empty_typed_schemas() {
+    fn all_36_tools_have_non_empty_typed_schemas() {
         let tools = all_tool_definitions();
         assert_eq!(tools.len(), 36);
         for tool in &tools {
@@ -826,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn all_32_tools_declare_accurate_mcp_annotations() {
+    fn all_36_tools_declare_accurate_mcp_annotations() {
         let tools = all_tool_definitions();
         assert_eq!(tools.len(), 36);
         let by_name: BTreeMap<&str, ToolAnnotations> = tools

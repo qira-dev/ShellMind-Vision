@@ -19,7 +19,7 @@
 [![MCP Server](https://img.shields.io/badge/MCP-36_Tools_%7C_5_Resources-purple.svg)](docs/mcp.md)
 [![OCR Languages](https://img.shields.io/badge/OCR-124%2B_Languages_(Gate--0)-10B981.svg)](docs/ocr-languages.md)
 
-[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (36 Tools)**](#model-context-protocol-32-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model) · [**Blueprint**](docs/BLUEPRINT.md)
+[**Architecture**](#system-architecture) · [**3-OS Parity**](#equal-3-os-native-parity-matrix) · [**Gate-0 OCR (124 Lang)**](#tri-layer-vision--gate-0-124-language-ocr) · [**MCP Reference (36 Tools)**](#model-context-protocol-36-tools--5-resources) · [**Benchmarks**](#verified-performance-benchmarks--footprint-slos) · [**Quickstart**](#quickstart) · [**CLI Reference**](#cli-command-reference) · [**Security**](#security--privacy-model) · [**Blueprint**](docs/BLUEPRINT.md)
 
 </div>
 
@@ -200,7 +200,7 @@ ShellMind Vision keeps **element provenance**, **execution mode**, and **OS boun
 
 ---
 
-## Model Context Protocol (32 Tools · 5 Resources)
+## Model Context Protocol (36 Tools · 5 Resources)
 
 Full schemas and JSON-RPC examples: **[docs/mcp.md](docs/mcp.md)**.
 
