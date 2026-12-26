@@ -63,7 +63,7 @@ resource_count = len(responses[3]["result"]["resources"])
 svg_res = responses[4]["result"]["structuredContent"]
 
 assert server_name == "shellmind-vision", f"unexpected serverInfo.name: {server_name}"
-assert tool_count == 32, f"expected 32 MCP tools, got {tool_count}"
+assert tool_count == 36, f"expected 36 MCP tools, got {tool_count}"
 assert resource_count == 5, f"expected 5 MCP resources, got {resource_count}"
 assert svg_res.get("ok") is True, f"inspect_svg failed: {svg_res}"
 
