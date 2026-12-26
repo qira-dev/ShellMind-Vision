@@ -4,6 +4,7 @@
 pub mod calibration;
 pub mod contour;
 pub mod fusion;
+pub mod occlusion;
 pub mod ocr;
 pub mod preprocess;
 pub mod simd;
@@ -16,10 +17,17 @@ pub use calibration::{
     MIN_CLEAN_SAMPLES_PER_BUCKET, PER_CROP_OCR_TIMEOUT_MS, clopper_pearson_upper_bound,
     verify_horizontal_relation_flip,
 };
-pub use contour::detect_visual_boxes;
+pub use contour::{
+    DIRTY_ROI_HALO_PX, EdgeBitset, MAX_CONTAINMENT_DEPTH, MAX_RAW_COMPONENTS_PER_FRAME,
+    MIN_DIVIDER_LEN_PX, MIN_ICON_SIZE_PX, detect_visual_boxes, detect_visual_boxes_1px,
+    detect_visual_boxes_1px_roi, detect_visual_boxes_auto,
+};
 pub use fusion::{
     FusionV5Output, crop_lossless_png_evidence, flatten_a11y_to_elements, fuse_tri_layer,
     fuse_tri_layer_v5, is_strict_token, merge_ocr_elements, merge_visual_boxes,
+};
+pub use occlusion::{
+    ALIGNMENT_DRIFT_WARN_PX, OcclusionDag, alignment_drift_px, build_occlusion_dag, overlap_ratio,
 };
 pub use ocr::models::{
     LanguageModelSpec, LanguageStatus, MAX_AUTO_ACTIVE_LANGUAGES, MIN_TRAINEDDATA_BYTES,
