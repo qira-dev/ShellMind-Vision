@@ -7,10 +7,12 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shellmind_core::{
-    AppPaths, CapturedFrame, LogicalPoint, LogicalRect, OcrBlock, OcrEngineKind, Result,
-    VisionError,
+    AppPaths, CapturedFrame, ConflictRecord, LogicalPoint, LogicalRect, OcrBlock, OcrCandidate,
+    OcrEngineKind, Result, VerificationVerdict, VisionError,
 };
 use shellmind_platform::NativeOcrEngine;
+
+use crate::calibration::{CalibrationBucket, CalibrationTable};
 
 pub use onnx_ppocr::{OnnxEngineStatus, OnnxPpOcrEngine};
 
@@ -21,6 +23,17 @@ pub struct OcrOutcome {
     pub engine_name: String,
     pub languages: Vec<String>,
     pub blocks: Vec<OcrBlock>,
+}
+
+/// Result of dual-engine BCEA consensus OCR execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OcrConsensusOutcome {
+    pub primary: OcrOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<OcrOutcome>,
+    pub verdict: VerificationVerdict,
+    pub engine_agreed: bool,
+    pub conflicts: Vec<ConflictRecord>,
 }
 
 /// Exact word-span match returned by `find_text_in_image`.
@@ -210,6 +223,150 @@ impl OcrRouter {
                 })
             }
         }
+    }
+
+    /// Executes BCEA-gated consensus OCR: runs the primary routed engine first and, when
+    /// any block score falls inside the borderline `[tau_minus, tau_plus)` band, automatically
+    /// invokes an independent secondary engine (ONNX or Tesseract) to verify or emit conflicts.
+    pub async fn recognize_frame_with_consensus(
+        &self,
+        frame: &CapturedFrame,
+        languages: &[String],
+        preferred: OcrEngineKind,
+        native: Option<&dyn NativeOcrEngine>,
+        calibration: &CalibrationTable,
+        is_hdr: bool,
+    ) -> Result<OcrConsensusOutcome> {
+        let primary = self
+            .recognize_frame(frame, languages, preferred, native)
+            .await?;
+        let bucket = CalibrationBucket::select(&primary.languages, is_hdr);
+        let th = calibration.thresholds_for(bucket);
+
+        let needs_consensus = primary.blocks.iter().any(|b| {
+            matches!(
+                th.evaluate_verdict(b.confidence, false),
+                VerificationVerdict::AcquireCrop
+            )
+        });
+        if !needs_consensus {
+            let all_ok = primary.blocks.iter().all(|b| b.confidence >= th.tau_plus);
+            let verdict = if all_ok {
+                VerificationVerdict::Verified
+            } else {
+                VerificationVerdict::Abstain
+            };
+            return Ok(OcrConsensusOutcome {
+                primary,
+                secondary: None,
+                verdict,
+                engine_agreed: true,
+                conflicts: Vec::new(),
+            });
+        }
+
+        // Select a second independent engine distinct from primary.
+        let secondary = match primary.engine_used {
+            OcrEngineKind::Native => {
+                if self.onnx.is_ready() && self.onnx.covers_languages(&primary.languages) {
+                    self.run_onnx(frame, &primary.languages)
+                        .await
+                        .ok()
+                        .map(|blocks| OcrOutcome {
+                            engine_used: OcrEngineKind::Onnx,
+                            engine_name: "onnx-ppocr".into(),
+                            languages: primary.languages.clone(),
+                            blocks,
+                        })
+                } else {
+                    self.tesseract
+                        .recognize_frame(frame, &primary.languages, &self.paths.models_dir())
+                        .await
+                        .ok()
+                        .map(|blocks| OcrOutcome {
+                            engine_used: OcrEngineKind::Tesseract,
+                            engine_name: "tesseract".into(),
+                            languages: primary.languages.clone(),
+                            blocks,
+                        })
+                }
+            }
+            OcrEngineKind::Onnx => self
+                .tesseract
+                .recognize_frame(frame, &primary.languages, &self.paths.models_dir())
+                .await
+                .ok()
+                .map(|blocks| OcrOutcome {
+                    engine_used: OcrEngineKind::Tesseract,
+                    engine_name: "tesseract".into(),
+                    languages: primary.languages.clone(),
+                    blocks,
+                }),
+            OcrEngineKind::Tesseract | OcrEngineKind::Auto | OcrEngineKind::Mock => {
+                if self.onnx.is_ready() && self.onnx.covers_languages(&primary.languages) {
+                    self.run_onnx(frame, &primary.languages)
+                        .await
+                        .ok()
+                        .map(|blocks| OcrOutcome {
+                            engine_used: OcrEngineKind::Onnx,
+                            engine_name: "onnx-ppocr".into(),
+                            languages: primary.languages.clone(),
+                            blocks,
+                        })
+                } else {
+                    None
+                }
+            }
+        };
+
+        let mut conflicts = Vec::new();
+        let mut agreed = true;
+        if let Some(sec) = &secondary {
+            for (idx, p_block) in primary.blocks.iter().enumerate() {
+                if let Some(s_block) = sec
+                    .blocks
+                    .iter()
+                    .find(|sb| sb.logical_bbox.iou(p_block.logical_bbox) >= 0.35)
+                    && !p_block
+                        .text
+                        .trim()
+                        .eq_ignore_ascii_case(s_block.text.trim())
+                {
+                    agreed = false;
+                    conflicts.push(ConflictRecord {
+                        element_ref: format!("@ocr{}", idx + 1),
+                        a11y_text: None,
+                        ocr_candidates: vec![
+                            OcrCandidate {
+                                engine: primary.engine_name.clone(),
+                                text: p_block.text.clone(),
+                                score: Some(p_block.confidence),
+                            },
+                            OcrCandidate {
+                                engine: sec.engine_name.clone(),
+                                text: s_block.text.clone(),
+                                score: Some(s_block.confidence),
+                            },
+                        ],
+                        evidence_crop: None,
+                        subtype: Some("engine_disagreement".into()),
+                    });
+                }
+            }
+        }
+
+        let verdict = match (&secondary, agreed) {
+            (Some(_), true) => VerificationVerdict::Verified,
+            (Some(_), false) | (None, _) => VerificationVerdict::Abstain,
+        };
+
+        Ok(OcrConsensusOutcome {
+            primary,
+            secondary,
+            verdict,
+            engine_agreed: agreed,
+            conflicts,
+        })
     }
 }
 

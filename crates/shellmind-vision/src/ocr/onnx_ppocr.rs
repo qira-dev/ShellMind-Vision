@@ -893,6 +893,31 @@ fn make_word(
     }
 }
 
+/// Required CoreML execution provider model format for deterministic PP-OCR inference.
+///
+/// Always configure CoreML EP with `ModelFormat = MLProgram` (never legacy `NeuralNetwork`)
+/// and validate outputs against CPU reference using [`max_confidence_drift`].
+pub const COREML_MODEL_FORMAT: &str = "MLProgram";
+
+/// Computes the maximum absolute confidence drift between CPU reference blocks and
+/// accelerator EP blocks matched by IoU >= 0.50. Returns `0.0` when empty.
+#[must_use]
+pub fn max_confidence_drift(reference: &[OcrBlock], candidate: &[OcrBlock]) -> f32 {
+    let mut max_drift = 0.0_f32;
+    for r in reference {
+        if let Some(c) = candidate
+            .iter()
+            .find(|cb| cb.logical_bbox.iou(r.logical_bbox) >= 0.50)
+        {
+            let diff = (r.confidence - c.confidence).abs();
+            if diff.is_finite() && diff > max_drift {
+                max_drift = diff;
+            }
+        }
+    }
+    max_drift
+}
+
 #[cfg(test)]
 mod tests {
     use ndarray::Array2;

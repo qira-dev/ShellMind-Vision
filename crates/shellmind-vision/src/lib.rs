@@ -1,6 +1,7 @@
 //! Deterministic Vision, SVG Engine (`roxmltree` + `kurbo`), Script-Aware Hybrid OCR,
 //! Pure-Rust UI Contour Detector, Set-of-Mark Renderer, and Tri-Layer Fusion engine.
 
+pub mod calibration;
 pub mod contour;
 pub mod fusion;
 pub mod ocr;
@@ -9,9 +10,16 @@ pub mod simd;
 pub mod som;
 pub mod svg;
 
+pub use calibration::{
+    BucketThresholds, CalibrationBucket, CalibrationTable, DEFAULT_DELTA, DEFAULT_RISK_ALPHA,
+    DriftMonitor, EVIDENCE_CROP_PADDING_PX, MAX_ACQUIRE_CROPS_PER_FRAME, MAX_RETRIES_PER_ELEMENT,
+    MIN_CLEAN_SAMPLES_PER_BUCKET, PER_CROP_OCR_TIMEOUT_MS, clopper_pearson_upper_bound,
+    verify_horizontal_relation_flip,
+};
 pub use contour::detect_visual_boxes;
 pub use fusion::{
-    flatten_a11y_to_elements, fuse_tri_layer, merge_ocr_elements, merge_visual_boxes,
+    FusionV5Output, crop_lossless_png_evidence, flatten_a11y_to_elements, fuse_tri_layer,
+    fuse_tri_layer_v5, is_strict_token, merge_ocr_elements, merge_visual_boxes,
 };
 pub use ocr::models::{
     LanguageModelSpec, LanguageStatus, MAX_AUTO_ACTIVE_LANGUAGES, MIN_TRAINEDDATA_BYTES,
@@ -21,10 +29,11 @@ pub use ocr::models::{
     onnx_engine_status, onnx_runtime_spec, parse_language_tokens, pinned_script_packs,
     resolve_effective_languages, select_script_pack,
 };
+pub use ocr::onnx_ppocr::{COREML_MODEL_FORMAT, max_confidence_drift};
 pub use ocr::tesseract::probe_tesseract_binary;
 pub use ocr::{
-    OcrOutcome, OcrRouter, OnnxEngineStatus, OnnxPpOcrEngine, TextMatch, find_text_in_blocks,
-    normalize_lang_code,
+    OcrConsensusOutcome, OcrOutcome, OcrRouter, OnnxEngineStatus, OnnxPpOcrEngine, TextMatch,
+    find_text_in_blocks, normalize_lang_code,
 };
 pub use preprocess::{
     DARK_MODE_MEDIAN_LUMA_THRESHOLD, OcrPreprocessResult, SMALL_CROP_MAX_DIM,
